@@ -3570,6 +3570,115 @@ class ExampointRegressionSuite(unittest.TestCase):
             finally:
                 srv.PYQ_BANK = orig_bank
 
+    def test_31_nvidia_api_payload_includes_model_and_auth_with_google_fallback(self):
+        import json
+        import unittest.mock as mock
+        import server as srv
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return self._raw
+
+        captured = []
+
+        def _fake_urlopen(req, timeout=None, context=None):
+            raw = req.data.decode("utf-8")
+            captured.append(
+                {
+                    "url": req.full_url,
+                    "headers": dict(req.header_items()),
+                    "body": json.loads(raw),
+                }
+            )
+            if captured[-1]["url"].startswith("https://integrate.api.nvidia.com"):
+                return _FakeResp(
+                    {
+                        "id": "chatcmpl-test",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": '{"ok": true}'},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"total_tokens": 12},
+                    }
+                )
+            return _FakeResp(
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": '{"ok": true}'}]},
+                            "finishReason": "STOP",
+                        }
+                    ]
+                }
+            )
+
+        self.assertEqual(
+            srv.validate_model_name("nvidia/llama-3.3-nemotron-super-49b-v1.5"),
+            "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+        )
+        self.assertEqual(srv.resolve_api_provider("nvapi-test-key"), "nvidia")
+        self.assertEqual(srv.resolve_api_provider("AIza-test-key"), "google")
+
+        with mock.patch.object(srv.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            nv_res = srv._post_generate_content(
+                api_key="nvapi-test-key",
+                model="nemotron-3-flash-preview",
+                prompt="Return JSON",
+                system_instruction="You are PYQIFY.",
+                temperature=0.1,
+                use_search=False,
+                timeout=10,
+                extra_parts=[{"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}}],
+            )
+            gg_res = srv._post_generate_content(
+                api_key="AIza-test-key",
+                model="nemotron-3-flash-preview",
+                prompt="Return JSON",
+                system_instruction="You are PYQIFY.",
+                temperature=0.1,
+                use_search=True,
+                timeout=10,
+            )
+
+        self.assertEqual(len(captured), 2)
+        nv = captured[0]
+        self.assertEqual(nv["url"], "https://integrate.api.nvidia.com/v1/chat/completions")
+        self.assertEqual(nv["body"].get("model"), "nemotron-3-flash-preview")
+        self.assertEqual(nv["body"].get("stream"), False)
+        self.assertEqual(nv["body"]["messages"][0]["role"], "system")
+        user_content = nv["body"]["messages"][1]["content"]
+        self.assertIsInstance(user_content, list)
+        self.assertEqual(user_content[1]["type"], "image_url")
+        self.assertTrue(user_content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+        headers_low = {str(k).lower(): v for k, v in nv["headers"].items()}
+        self.assertEqual(headers_low.get("authorization"), "Bearer nvapi-test-key")
+        self.assertNotIn("x-goog-api-key", headers_low)
+        self.assertEqual(nv_res["candidates"][0]["content"]["parts"][0]["text"], '{"ok": true}')
+        self.assertEqual(nv_res["candidates"][0]["finishReason"], "STOP")
+
+        gg = captured[1]
+        self.assertIn("/models/gemini-3-flash-preview:generateContent", gg["url"])
+        parse_gg = {**gg["body"], **{"candidates": gg_res["candidates"]}}
+        self.assertEqual(srv.extract_json_from_text(gg_res["candidates"][0]["content"]["parts"][0]["text"]), {"ok": True})
+        self.assertIn("google_search", json.dumps(parse_gg))
+
+        browser_js = (ROOT_DIR / "gemini_client.js").read_text(encoding="utf-8")
+        self.assertIn("https://integrate.api.nvidia.com/v1/chat/completions", browser_js)
+        self.assertIn("model: safeModel", browser_js)
+        self.assertIn("nvidiaResponseToGemini", browser_js)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -53,10 +53,75 @@
 
   function validateModelName(model) {
     const cleaned = String(model || DEFAULT_MODEL).trim();
-    if (!/^[a-zA-Z0-9._-]+$/.test(cleaned)) {
+    if (!/^[a-zA-Z0-9._/-]+$/.test(cleaned)) {
       throw new Error("Invalid Nematron model identifier.");
     }
     return cleaned;
+  }
+
+  const GOOGLE_MODEL_ALIASES = {
+    "nemotron-3-flash-preview": "gemini-3-flash-preview",
+    "nemotron-3.1-flash-lite": "gemini-3.1-flash-lite",
+    "nemotron-flash-lite-latest": "gemini-flash-lite-latest",
+    "nemotron-flash-latest": "gemini-flash-latest",
+    "nemotron-3.1-pro-preview": "gemini-3.1-pro-preview",
+  };
+
+  function resolveApiProvider(apiKey) {
+    const key = String(apiKey || "").trim();
+    if (key.startsWith("AIza")) return "google";
+    return "nvidia";
+  }
+
+  function nvidiaUserContent(prompt, extraParts) {
+    const parts = Array.isArray(extraParts) ? extraParts : [];
+    if (!parts.length) return prompt;
+    const content = [{ type: "text", text: prompt }];
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      const inline = part.inlineData || part.inline_data || null;
+      if (inline) {
+        const mime = inline.mimeType || inline.mime_type || "image/png";
+        const data = inline.data || "";
+        if (data) content.push({ type: "image_url", image_url: { url: `data:${mime};base64,${data}` } });
+        continue;
+      }
+      if (part.text) content.push({ type: "text", text: String(part.text) });
+    }
+    return content;
+  }
+
+  function nvidiaResponseToGemini(raw) {
+    if (!raw || typeof raw !== "object") return { candidates: [] };
+    if (Array.isArray(raw.candidates) && raw.candidates.length) return raw;
+    const choices = Array.isArray(raw.choices) ? raw.choices : [];
+    if (!choices.length) {
+      const err = raw.error;
+      const msg = (err && typeof err === "object" ? err.message : String(err || "")) || "Empty NVIDIA response";
+      return { candidates: [], error: { message: msg }, promptFeedback: { blockReason: msg } };
+    }
+    const first = choices[0] || {};
+    const msg = first.message || {};
+    let text = "";
+    if (Array.isArray(msg.content)) {
+      text = msg.content.map((p) => (p && typeof p === "object" ? String(p.text || "") : "")).filter(Boolean).join("\n").trim();
+    } else {
+      text = String(msg.content || "").trim();
+    }
+    if (!text && msg.reasoning_content) text = String(msg.reasoning_content || "").trim();
+    const finishRaw = String(first.finish_reason || "stop").toLowerCase();
+    const finishMap = { stop: "STOP", length: "MAX_TOKENS", content_filter: "SAFETY", tool_calls: "STOP", function_call: "STOP" };
+    return {
+      candidates: [
+        {
+          index: 0,
+          content: { role: "model", parts: text ? [{ text }] : [] },
+          finishReason: finishMap[finishRaw] || finishRaw.toUpperCase(),
+        },
+      ],
+      usageMetadata: raw.usage || {},
+      _provider: "nvidia",
+    };
   }
 
   const SUPERSCRIPTS = {
@@ -352,28 +417,53 @@
 
   async function postGenerateContent({ apiKey, model, prompt, systemInstruction, temperature, useSearch, timeoutMs, extraParts = null }) {
     const safeModel = validateModelName(model);
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(safeModel)}:generateContent`;
-
-    const generationConfig = {
-      temperature,
-      maxOutputTokens: 32768,
-    };
-    if (!useSearch) {
-      generationConfig.responseMimeType = "application/json";
-    }
-
-    const userParts = [{ text: prompt }];
-    if (Array.isArray(extraParts) && extraParts.length) {
-      userParts.push(...extraParts);
-    }
-
-    const body = {
-      system_instruction: { parts: [{ text: systemInstruction }] },
-      contents: [{ role: "user", parts: userParts }],
-      generationConfig,
-    };
-    if (useSearch) {
-      body.tools = [{ google_search: {} }];
+    const provider = resolveApiProvider(apiKey);
+    let endpoint;
+    let headers;
+    let body;
+    if (provider === "nvidia") {
+      endpoint = "https://integrate.api.nvidia.com/v1/chat/completions";
+      const messages = [];
+      if (systemInstruction) messages.push({ role: "system", content: systemInstruction });
+      messages.push({ role: "user", content: nvidiaUserContent(prompt, extraParts) });
+      body = {
+        model: safeModel,
+        messages,
+        temperature,
+        max_tokens: 32768,
+        stream: false,
+      };
+      headers = {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${String(apiKey || "").trim()}`,
+      };
+    } else {
+      const googleModel = GOOGLE_MODEL_ALIASES[safeModel] || safeModel;
+      endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(googleModel)}:generateContent`;
+      const generationConfig = {
+        temperature,
+        maxOutputTokens: 32768,
+      };
+      if (!useSearch) {
+        generationConfig.responseMimeType = "application/json";
+      }
+      const userParts = [{ text: prompt }];
+      if (Array.isArray(extraParts) && extraParts.length) {
+        userParts.push(...extraParts);
+      }
+      body = {
+        system_instruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: "user", parts: userParts }],
+        generationConfig,
+      };
+      if (useSearch) {
+        body.tools = [{ google_search: {} }];
+      }
+      headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      };
     }
 
     const controller = new AbortController();
@@ -381,19 +471,17 @@
     try {
       const resp = await fetch(endpoint, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
       const json = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        const msg = json?.error?.message || `HTTP ${resp.status}`;
+        const errObj = json?.error;
+        const msg = (errObj && typeof errObj === "object" ? errObj.message : String(errObj || "")) || json?.detail || json?.message || `HTTP ${resp.status}`;
         throw new Error(`Nematron API HTTP ${resp.status}: ${msg}`);
       }
-      return json;
+      return provider === "nvidia" ? nvidiaResponseToGemini(json) : json;
     } catch (err) {
       if (err.name === "AbortError") {
         throw new Error(`Request timed out contacting Nematron API (${safeModel}).`);

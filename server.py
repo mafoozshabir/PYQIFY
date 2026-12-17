@@ -146,15 +146,106 @@ def get_api_key(payload: dict) -> str:
 def validate_model_name(model: str, service: str = "nemotron") -> str:
     """Ensure model name contains only safe identifier characters."""
     cleaned = (model or DEFAULT_MODEL).strip()
-    if service == "nemotron":
-        if not re.fullmatch(r"[a-zA-Z0-9._-]+", cleaned):
-            raise ValueError("Invalid Nematron model identifier.")
-    elif service == "nemotron":
-        if not re.fullmatch(r"[a-zA-Z0-9._-]+", cleaned):
+    if service in ("nemotron", "nvidia", "google", "gemini"):
+        if not re.fullmatch(r"[a-zA-Z0-9._/-]+", cleaned):
             raise ValueError("Invalid Nematron model identifier.")
     else:
         raise ValueError(f"Unknown service: {service}")
     return cleaned
+
+
+# Backward-compatible mapping when a user supplies a Google Gemini API key
+# while the UI shows the renamed Nematron model labels.
+GOOGLE_MODEL_ALIASES = {
+    "nemotron-3-flash-preview": "gemini-3-flash-preview",
+    "nemotron-3.1-flash-lite": "gemini-3.1-flash-lite",
+    "nemotron-flash-lite-latest": "gemini-flash-lite-latest",
+    "nemotron-flash-latest": "gemini-flash-latest",
+    "nemotron-3.1-pro-preview": "gemini-3.1-pro-preview",
+}
+
+
+def resolve_api_provider(api_key: str, service: str = "nemotron") -> str:
+    """Detect whether a key should use NVIDIA NIM (OpenAI-compatible) or Google Gemini REST."""
+    svc = (service or "nemotron").strip().lower()
+    if svc in ("google", "gemini"):
+        return "google"
+    key = str(api_key or "").strip()
+    if key.startswith("AIza"):
+        return "google"
+    # NVIDIA NIM keys start with nvapi-; unknown/custom keys default to the
+    # OpenAI-compatible NVIDIA endpoint used by this project.
+    return "nvidia"
+
+
+def _nvidia_user_content(prompt: str, extra_parts: list[dict] | None = None):
+    """Convert Gemini-style parts into OpenAI/NVIDIA chat content."""
+    parts = extra_parts or []
+    if not parts:
+        return prompt
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        inline = part.get("inlineData") or part.get("inline_data") or {}
+        if inline:
+            mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+            data = inline.get("data") or ""
+            if data:
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{data}"},
+                    }
+                )
+            continue
+        text = part.get("text")
+        if text:
+            content.append({"type": "text", "text": str(text)})
+    return content
+
+
+def _nvidia_response_to_gemini(raw: dict) -> dict:
+    """Adapt an OpenAI-compatible chat/completions response to the internal Gemini shape."""
+    if not isinstance(raw, dict):
+        return {"candidates": []}
+    if raw.get("candidates"):
+        return raw
+    choices = raw.get("choices") or []
+    if not choices:
+        err = raw.get("error")
+        msg = err.get("message") if isinstance(err, dict) else str(err or "Empty NVIDIA response")
+        return {"candidates": [], "error": {"message": msg}, "promptFeedback": {"blockReason": msg}}
+    first = choices[0] or {}
+    message = first.get("message") or {}
+    content = message.get("content")
+    if isinstance(content, list):
+        text = "\n".join(
+            str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("text")
+        ).strip()
+    else:
+        text = str(content or "").strip()
+    if not text and message.get("reasoning_content"):
+        text = str(message.get("reasoning_content") or "").strip()
+    finish_raw = str(first.get("finish_reason") or "stop").lower()
+    finish_map = {
+        "stop": "STOP",
+        "length": "MAX_TOKENS",
+        "content_filter": "SAFETY",
+        "tool_calls": "STOP",
+        "function_call": "STOP",
+    }
+    return {
+        "candidates": [
+            {
+                "index": 0,
+                "content": {"role": "model", "parts": ([{"text": text}] if text else [])},
+                "finishReason": finish_map.get(finish_raw, finish_raw.upper()),
+            }
+        ],
+        "usageMetadata": raw.get("usage") or {},
+        "_provider": "nvidia",
+    }
 
 
 def extract_json_from_text(text: str) -> dict:
@@ -267,55 +358,79 @@ def _post_generate_content(
     extra_parts: list[dict] = None,
     service: str = "nemotron",
 ) -> dict:
-    """Execute a single LLM generateContent HTTP request (Nematron or Nematron)."""
+    """Execute a single LLM request using the provider matching the API key."""
     _pace_nemotron_dispatch()
     safe_model = validate_model_name(model, service=service)
-    if service == "nemotron":
-        endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
+    provider = resolve_api_provider(api_key, service=service)
+
+    if provider == "nvidia":
+        endpoint = os.environ.get("NEMOTRON_API_URL", "").strip() or "https://integrate.api.nvidia.com/v1/chat/completions"
+        messages: list[dict] = []
+        if system_instruction:
+            messages.append({"role": "system", "content": system_instruction})
+        messages.append({"role": "user", "content": _nvidia_user_content(prompt, extra_parts)})
+        body: dict = {
+            "model": safe_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": 32768,
+            "stream": False,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        }
     else:
+        google_model = GOOGLE_MODEL_ALIASES.get(safe_model, safe_model)
         endpoint = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{urllib.parse.quote(safe_model, safe='')}:generateContent"
+            f"{urllib.parse.quote(google_model, safe='')}:generateContent"
         )
-
-    gen_config = {
-        "temperature": temperature,
-        "maxOutputTokens": 32768,
-    }
-    if not use_search:
-        gen_config["responseMimeType"] = "application/json"
-
-    user_parts: list[dict] = [{"text": prompt}]
-    if extra_parts:
-        user_parts.extend(extra_parts)
-
-    body = {
-        "system_instruction": {"parts": [{"text": system_instruction}]},
-        "contents": [{"role": "user", "parts": user_parts}],
-        "generationConfig": gen_config,
-    }
-    if use_search:
-        body["tools"] = [{"google_search": {}}]
+        gen_config = {
+            "temperature": temperature,
+            "maxOutputTokens": 32768,
+        }
+        if not use_search:
+            gen_config["responseMimeType"] = "application/json"
+        user_parts: list[dict] = [{"text": prompt}]
+        if extra_parts:
+            user_parts.extend(extra_parts)
+        body = {
+            "system_instruction": {"parts": [{"text": system_instruction}]},
+            "contents": [{"role": "user", "parts": user_parts}],
+            "generationConfig": gen_config,
+        }
+        if use_search:
+            body["tools"] = [{"google_search": {}}]
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        }
 
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
+        headers=headers,
         method="POST",
     )
 
     ctx = ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = json.loads(resp.read().decode("utf-8"))
+        return _nvidia_response_to_gemini(raw) if provider == "nvidia" else raw
     except urllib.error.HTTPError as err:
         err_body = err.read().decode("utf-8", errors="replace")
         try:
             err_json = json.loads(err_body)
-            message = err_json.get("error", {}).get("message") or err_body
+            err_obj = err_json.get("error")
+            if isinstance(err_obj, dict):
+                message = err_obj.get("message") or err_body
+            elif err_obj:
+                message = str(err_obj)
+            else:
+                message = err_json.get("detail") or err_body
         except json.JSONDecodeError:
             message = err_body or str(err)
         raise RuntimeError(f"Nematron API HTTP {err.code}: {message}") from err
