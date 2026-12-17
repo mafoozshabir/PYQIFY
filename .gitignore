@@ -2,5 +2,11 @@
 __pycache__/
 *.pyc
 *.db
+*.db-shm
+*.db-wal
 .DS_Store
 source_archives/
+server.log
+server.pid
+*.bak
+*.bak_*

@@ -12,8 +12,12 @@ from __future__ import annotations
 
 import base64
 import io
+import os
+from pathlib import Path
 import re
 import struct
+import subprocess
+import tempfile
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
@@ -58,8 +62,8 @@ STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 </w:styles>
 """
 
-_SUPERSCRIPTS = str.maketrans("0123456789+-n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ")
-_SUBSCRIPTS = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
+_SUPERSCRIPTS = str.maketrans("0123456789+-−n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻ⁿ")
+_SUBSCRIPTS = str.maketrans("0123456789+-−", "₀₁₂₃₄₅₆₇₈₉₊₋₋")
 
 _LATEX_SYMBOL_MAP = [
     (r"\\times(?![A-Za-z])", "×"),
@@ -67,11 +71,12 @@ _LATEX_SYMBOL_MAP = [
     (r"\\cdot(?![A-Za-z])", "·"),
     (r"\\pm(?![A-Za-z])", "±"),
     (r"\\mp(?![A-Za-z])", "∓"),
-    (r"\\leq?(?![A-Za-z])", "≤"),
-    (r"\\geq?(?![A-Za-z])", "≥"),
-    (r"\\neq?(?![A-Za-z])", "≠"),
-    (r"\\approx(?![A-Za-z])", "≈"),
+    (r"\\(?:leq?|leqslant)(?![A-Za-z])", "≤"),
+    (r"\\(?:geq?|geqslant)(?![A-Za-z])", "≥"),
+    (r"\\(?:neq?|not\s*=)(?![A-Za-z])", "≠"),
+    (r"\\(?:approx|simeq)(?![A-Za-z])", "≈"),
     (r"\\equiv(?![A-Za-z])", "≡"),
+    (r"\\doteq(?![A-Za-z])", "≐"),
     (r"\\propto(?![A-Za-z])", "∝"),
     (r"\\infty(?![A-Za-z])", "∞"),
     (r"\\rightarrow(?![A-Za-z])|\\to(?![A-Za-z])", "→"),
@@ -79,12 +84,12 @@ _LATEX_SYMBOL_MAP = [
     (r"\\leftrightarrow(?![A-Za-z])", "↔"),
     (r"\\Rightarrow(?![A-Za-z])|\\implies(?![A-Za-z])", "⇒"),
     (r"\\Leftrightarrow(?![A-Za-z])|\\iff(?![A-Za-z])", "⇔"),
-    (r"\\degree(?![A-Za-z])|\^\\circ(?![A-Za-z])|\\circ(?![A-Za-z])", "°"),
+    (r"\\degree(?![A-Za-z])|\^\s*\{\s*\\circ\s*\}|\^\s*\\circ(?![A-Za-z])|\\circ(?![A-Za-z])", "°"),
     (r"\\therefore(?![A-Za-z])", "∴"),
     (r"\\because(?![A-Za-z])", "∵"),
     (r"\\forall(?![A-Za-z])", "∀"),
     (r"\\exists(?![A-Za-z])", "∃"),
-    (r"\\notin(?![A-Za-z])", "∉"),
+    (r"\\(?:notin|not\s*\\in)(?![A-Za-z])", "∉"),
     (r"\\in(?![A-Za-z])", "∈"),
     (r"\\subseteq(?![A-Za-z])", "⊆"),
     (r"\\subset(?![A-Za-z])", "⊂"),
@@ -115,11 +120,26 @@ _LATEX_SYMBOL_MAP = [
     (r"\\(?:epsilon|varepsilon)(?![A-Za-z])", "ε"),
     (r"\\tau(?![A-Za-z])", "τ"),
     (r"\\nabla(?![A-Za-z])", "∇"),
+    (r"\\hbar(?![A-Za-z])", "ℏ"),
+    (r"\\(?:AA|mathring\{A\})(?![A-Za-z])", "Å"),
+    (r"\\ell(?![A-Za-z])", "ℓ"),
+    (r"\\oint(?![A-Za-z])", "∮"),
+    (r"\\iint(?![A-Za-z])", "∬"),
     (r"\\int(?![A-Za-z])", "∫"),
     (r"\\sum(?![A-Za-z])", "∑"),
+    (r"\\prod(?![A-Za-z])", "∏"),
     (r"\\partial(?![A-Za-z])", "∂"),
+    (r"\\langle(?![A-Za-z])", "⟨"),
+    (r"\\rangle(?![A-Za-z])", "⟩"),
+    (r"\\lfloor(?![A-Za-z])", "⌊"),
+    (r"\\rfloor(?![A-Za-z])", "⌋"),
+    (r"\\lceil(?![A-Za-z])", "⌈"),
+    (r"\\rceil(?![A-Za-z])", "⌉"),
+    (r"\\(?:lVert|rVert)(?![A-Za-z])", "‖"),
+    (r"\\(?:lvert|rvert)(?![A-Za-z])", "|"),
+    (r"\\(?:cdots|ldots|dots)(?![A-Za-z])", "…"),
     (r"\\(sin|cos|tan|cot|sec|csc|log|ln|lim|max|min)(?![A-Za-z])", r"\1"),
-    (r"\\(?:left|right)(?![A-Za-z])", ""),
+    (r"\\(?:left|right)(?:\.|(?![A-Za-z]))", ""),
     (r"\\(?:qquad|quad)(?![A-Za-z])", "  "),
     (r"\\[,;:!]", " "),
     (r"\\%", "%"),
@@ -131,11 +151,12 @@ def repair_json_latex_escapes(raw_text: str) -> str:
     """Escape raw LaTeX backslashes inside JSON text before json.loads()."""
     raw_text = re.sub(
         r'(?<!\\)\\('
-        r'times|theta|tau|tan|to|triangle|textbf|textit|text|therefore|top|tilde|'
+        r'times|theta|tau|tan|to|triangle|triangleleft|textbf|textit|text|textstyle|therefore|top|tilde|tfrac|'
         r'frac|forall|flat|fbox|'
-        r'beta|binom|bar|big|Big|bullet|boxed|because|begin|bot|'
+        r'beta|binom|bar|big|Big|bullet|boxed|because|begin|bot|boldsymbol|bmatrix|bowtie|bigotimes|bigoplus|'
+        r'pmatrix|vmatrix|substack|'
         r'rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rm|'
-        r'neq|ne|nu|nabla|notin|ni|natural|newline|nmid'
+        r'neq|ne|nu|nabla|notin|ni|natural|newline|nmid|nleq|ngeq'
         r')\b',
         r'\\\\\1',
         raw_text,
@@ -153,10 +174,12 @@ def normalize_math_text(text: str) -> str:
     # Recover control characters accidentally produced by unescaped JSON \t, \f, \b, \r, \n in LaTeX
     tab_map = {
         "imes": "×", "heta": "θ", "au": "τ", "an": "tan", "o": "→",
-        "riangle": "△", "herefore": "∴", "ext": "", "extbf": "", "extit": "",
+        "riangle": "△", "riangleleft": "◁", "herefore": "∴",
+        "ext": "", "extbf": "", "extit": "", "extstyle": "",
+        "frac": r"\frac",
     }
     s = re.sub(
-        r"\x09(imes|heta|au|an\b|o\b|riangle|herefore|extbf|extit|ext)",
+        r"\x09(imes|heta|au|an\b|o\b|riangleleft|riangle|herefore|extstyle|extbf|extit|ext|frac)",
         lambda m: tab_map.get(m.group(1), m.group(1)),
         s,
     )
@@ -165,12 +188,20 @@ def normalize_math_text(text: str) -> str:
     s = re.sub(r"\x08(eta)\b", "β", s)
     s = re.sub(r"\x08(ecause)\b", "∵", s)
     s = re.sub(r"\x08(inom)\b", lambda _: r"\binom", s)
+    s = re.sub(r"\x08(matrix|oldsymbol)\b", lambda m: f"\\b{m.group(1)}", s)
     s = re.sub(
-        r"\x0d(ho|ightarrow|ight)",
-        lambda m: {"ho": "ρ", "ightarrow": "→", "ight": ""}[m.group(1)],
+        r"\x0d(ho|ightarrow|ight|angle|ceil|floor)",
+        lambda m: {"ho": "ρ", "ightarrow": "→", "ight": "", "angle": "⟩", "ceil": "⌉", "floor": "⌋"}[m.group(1)],
         s,
     )
-    s = re.sub(r"\x0a(otin|eq|abla|u)\b", lambda m: {"otin": "∉", "eq": "≠", "abla": "∇", "u": "ν"}[m.group(1)], s)
+    s = re.sub(
+        r"\x0a(otin|eq|abla|u|leq|geq)\b",
+        lambda m: {"otin": "∉", "eq": "≠", "abla": "∇", "u": "ν", "leq": "≰", "geq": "≱"}[m.group(1)],
+        s,
+    )
+
+    # Clean PDF ligatures and normalize Unicode minus in math tokens cleanly
+    s = s.replace("\ufb01", "fi").replace("\ufb02", "fl")
 
     # Strip $...$ or $$...$$ delimiters
     s = re.sub(r"\$\$([^$]+)\$\$", r"\1", s)
@@ -179,19 +210,26 @@ def normalize_math_text(text: str) -> str:
     # Convert \binom{n}{r} -> C(n, r)
     s = re.sub(r"\\binom\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"C(\1, \2)", s)
 
-    # Convert \frac without braces (e.g. \frac12, \frac 1 2) and \frac{a}{b}
-    s = re.sub(r"\\frac\s+([A-Za-z0-9])\s+([A-Za-z0-9])(?![A-Za-z0-9])", r"\1/\2", s)
-    s = re.sub(r"\\frac\s*([0-9])\s*([0-9])(?![0-9])", r"\1/\2", s)
-    s = re.sub(r"\\frac\s*\{([^{}]+)\}\s*([A-Za-z0-9])(?![A-Za-z0-9])", r"\1/\2", s)
-    s = re.sub(r"\\frac\s*([A-Za-z0-9])\s*\{([^{}]+)\}", r"\1/\2", s)
-    for _ in range(3):
-        s = re.sub(
-            r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}",
-            lambda m: f"{m.group(1)}/{m.group(2)}"
-            if re.fullmatch(r"[A-Za-z0-9.π]+", m.group(1).strip()) and re.fullmatch(r"[A-Za-z0-9.π]+", m.group(2).strip())
-            else f"({m.group(1)})/({m.group(2)})",
+    # Convert \mathbb{R/N/Z/Q/C}
+    _bb_map = {"R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ"}
+    s = re.sub(r"\\mathbb\s*\{([RNZQC])\}", lambda m: _bb_map.get(m.group(1), m.group(1)), s)
+
+    # Convert \frac, \dfrac, \tfrac, \cfrac (supports nested innermost-first passes and negative numerators)
+    s = re.sub(r"\\(?:d|t|c)?frac\s+([A-Za-z0-9\-−])\s+([A-Za-z0-9])(?![A-Za-z0-9])", r"\1/\2", s)
+    s = re.sub(r"\\(?:d|t|c)?frac\s*(-?[0-9])\s*([0-9])(?![0-9])", r"\1/\2", s)
+    s = re.sub(r"\\(?:d|t|c)?frac\s*\{([^{}]+)\}\s*([A-Za-z0-9])(?![A-Za-z0-9])", r"(\1)/\2", s)
+    s = re.sub(r"\\(?:d|t|c)?frac\s*([A-Za-z0-9])\s*\{([^{}]+)\}", r"\1/(\2)", s)
+    for _ in range(5):
+        s_next = re.sub(
+            r"\\(?:d|t|c)?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}",
+            lambda m: f"{m.group(1).strip()}/{m.group(2).strip()}"
+            if re.fullmatch(r"[-−]?[A-Za-z0-9.π]+", m.group(1).strip()) and re.fullmatch(r"[A-Za-z0-9.π]+", m.group(2).strip())
+            else f"({m.group(1).strip()})/({m.group(2).strip()})",
             s,
         )
+        if s_next == s:
+            break
+        s = s_next
 
     # Convert \sqrt[n]{x}, \sqrt{x}, and braceless \sqrt2
     s = re.sub(r"\\sqrt\s*\[([^\]]+)\]\s*\{([^{}]+)\}", r"(\2)^(1/\1)", s)
@@ -202,25 +240,24 @@ def normalize_math_text(text: str) -> str:
     )
     s = re.sub(r"\\sqrt\s*([A-Za-z0-9]+)", r"√\1", s)
 
-    # Convert \vec{E}, \hat{i}, \bar{x}, \overline{AB}, \text{...}
-    s = re.sub(r"\\(?:text|mathrm|mathbf|mathit|textbf|textit|operatorname)\s*\{([^{}]+)\}", r"\1", s)
-    s = re.sub(r"\\vec\s*\{([^{}]+)\}", r"\1⃗", s)
-    s = re.sub(r"\\hat\s*\{([^{}]+)\}", r"\1̂", s)
-    s = re.sub(r"\\(?:bar|overline)\s*\{([^{}]+)\}", r"\1̄", s)
-    s = re.sub(r"\\(?:boxed)\s*\{([^{}]+)\}", r"\1", s)
+    # Convert \vec{E}, \overrightarrow{AB}, \hat{i}, \bar{x}, \overline{AB}, \text{...}
+    s = re.sub(r"\\(?:text|mathrm|mathbf|mathit|textbf|textit|boldsymbol|operatorname|mathcal|boxed)\s*\{([^{}]+)\}", r"\1", s)
+    s = re.sub(r"\\(?:vec|overrightarrow)\s*\{([^{}]+)\}", r"\1⃗", s)
+    s = re.sub(r"\\(?:hat|widehat)\s*\{([^{}]+)\}", r"\1̂", s)
+    s = re.sub(r"\\(?:bar|overline|widetilde)\s*\{([^{}]+)\}", r"\1̄", s)
 
     # Replace LaTeX commands with crisp Unicode math operators/symbols
     for pattern, repl in _LATEX_SYMBOL_MAP:
         s = re.sub(pattern, repl, s)
 
-    # Convert ^{exp} and ^-19, ^2, ^n into Unicode superscripts
-    s = re.sub(r"\^\{([0-9+\-n]+)\}", lambda m: m.group(1).translate(_SUPERSCRIPTS), s)
+    # Convert ^{exp} and ^-19, ^−19, ^2, ^n into Unicode superscripts cleanly
+    s = re.sub(r"\^\{([0-9+\-−n]+)\}", lambda m: m.group(1).translate(_SUPERSCRIPTS), s)
     s = re.sub(r"\^\{([^{}]+)\}", r"^(\1)", s)
-    s = re.sub(r"\^(-?[0-9]+)\b", lambda m: m.group(1).translate(_SUPERSCRIPTS), s)
+    s = re.sub(r"\^([+\-−]?[0-9]+)\b", lambda m: m.group(1).translate(_SUPERSCRIPTS), s)
 
     # Convert _{sub} and single-digit _0.._9 into clean subscripts
-    s = re.sub(r"_\{([0-9+\-]+)\}", lambda m: m.group(1).translate(_SUBSCRIPTS), s)
-    s = re.sub(r"_\{([A-Za-z0-9,]+)\}", r"_\1", s)
+    s = re.sub(r"_\{([0-9+\-−]+)\}", lambda m: m.group(1).translate(_SUBSCRIPTS), s)
+    s = re.sub(r"_\{([A-Za-z0-9,+−-]+)\}", r"_\1", s)
     s = re.sub(r"_([0-9])(?![0-9A-Za-z])", lambda m: m.group(1).translate(_SUBSCRIPTS), s)
     s = re.sub(r"([∫∑])([₀-₉])([A-Za-zπ0-9]+)/([0-9]+)", r"\1\2^(\3/\4)", s)
 
@@ -303,24 +340,64 @@ def _p(
     return f"<w:p><w:pPr>{''.join(ppr_parts)}</w:pPr>{''.join(runs)}</w:p>"
 
 
+def _coerce_png_bytes(img_bytes: bytes) -> bytes | None:
+    """Return valid PNG bytes cleanly (converting JPEG/TIFF inputs to PNG via macOS sips when available)."""
+    if not img_bytes:
+        return None
+    if len(img_bytes) >= 24 and img_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return img_bytes
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "src.img")
+            dst = os.path.join(td, "out.png")
+            Path(src).write_bytes(img_bytes)
+            subprocess.run(
+                ["sips", "-s", "format", "png", src, "--out", dst],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            if os.path.exists(dst):
+                out_b = Path(dst).read_bytes()
+                if len(out_b) >= 24 and out_b[:8] == b"\x89PNG\r\n\x1a\n":
+                    return out_b
+    except Exception:
+        pass
+    return None
+
+
 def _extract_png_bytes_and_emus(q_obj: dict) -> tuple[bytes, int, int] | None:
-    """Decode question/OR diagramPng or diagramImage data URL and compute proportional Word EMU dimensions."""
+    """Decode question/OR image (data URL PNG/JPEG or disk crop asset) and compute proportional Word EMU dimensions."""
     if not isinstance(q_obj, dict):
         return None
-    raw = str(q_obj.get("diagramPng") or q_obj.get("diagramImage") or "").strip()
-    if not raw.startswith("data:image/png;base64,"):
+    raw = str(q_obj.get("diagramPng") or q_obj.get("diagramImage") or q_obj.get("image") or "").strip()
+    png_bytes: bytes | None = None
+    if raw.startswith("data:image/") and ";base64," in raw:
+        try:
+            decoded = base64.b64decode(raw.split(",", 1)[1])
+            png_bytes = _coerce_png_bytes(decoded)
+        except Exception:
+            png_bytes = None
+    if png_bytes is None:
+        rel_asset = str(q_obj.get("diagramAssetPath") or q_obj.get("assetPath") or "").strip().lstrip("/")
+        if rel_asset and ".." not in rel_asset and rel_asset.startswith("source_archives/crops/"):
+            cand = (Path(__file__).resolve().parent / rel_asset).resolve()
+            if cand.is_file():
+                try:
+                    png_bytes = _coerce_png_bytes(cand.read_bytes())
+                except OSError:
+                    png_bytes = None
+    if not png_bytes:
         return None
     try:
-        png_bytes = base64.b64decode(raw.split(",", 1)[1])
-        if len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
-            return None
         w_px, h_px = struct.unpack(">II", png_bytes[16:24])
         if w_px <= 0 or h_px <= 0:
             return None
-        max_w_emu = 3657600
+        max_w_emu = 4200000
         cx = min(max_w_emu, w_px * 9525)
-        cy = max(250000, int(round(cx * (h_px / float(w_px)))))
-        max_h_emu = 2900000
+        cy = max(72000, int(round(cx * (h_px / float(w_px)))))
+        max_h_emu = 3200000
         if cy > max_h_emu:
             cx = int(round(cx * (max_h_emu / float(cy))))
             cy = max_h_emu
@@ -360,6 +437,12 @@ def _render_paper_paragraphs(
     paras: list[str] = []
 
     def _maybe_append_diagram(q_obj: dict) -> None:
+        tbl_md = str(q_obj.get("tableMarkdown") or "").strip()
+        if tbl_md:
+            for tline in tbl_md.splitlines():
+                if tline.strip():
+                    paras.append(_p(tline.strip(), size_half_pts=19, space_after=30))
+        emitted_primary = False
         if media_entries is not None:
             decoded = _extract_png_bytes_and_emus(q_obj)
             if decoded is not None:
@@ -368,7 +451,28 @@ def _render_paper_paragraphs(
                 rel_id = f"rIdImg{idx}"
                 media_entries.append((f"media/image{idx}.png", png_bytes))
                 paras.append(_drawing_paragraph(rel_id, idx, cx, cy))
-                return
+                emitted_primary = True
+            for sd in (q_obj.get("secondaryDiagrams") or []):
+                if isinstance(sd, dict):
+                    sdec = _extract_png_bytes_and_emus(sd)
+                    if sdec is not None:
+                        spng, scx, scy = sdec
+                        sidx = len(media_entries) + 1
+                        media_entries.append((f"media/image{sidx}.png", spng))
+                        paras.append(_drawing_paragraph(f"rIdImg{sidx}", sidx, scx, scy))
+            for od in (q_obj.get("optionDiagrams") or []):
+                if isinstance(od, dict):
+                    odec = _extract_png_bytes_and_emus(od)
+                    if odec is not None:
+                        opng, ocx, ocy = odec
+                        oidx = len(media_entries) + 1
+                        lbl = str(od.get("label") or "").strip()
+                        if lbl:
+                            paras.append(_p(f"Figure Option {lbl}:", bold=True, align="center", size_half_pts=18, space_after=20))
+                        media_entries.append((f"media/image{oidx}.png", opng))
+                        paras.append(_drawing_paragraph(f"rIdImg{oidx}", oidx, ocx, ocy))
+        if emitted_primary:
+            return
         desc = str(q_obj.get("diagramDescription") or "").strip()
         spec = q_obj.get("diagramSpec")
         if desc:
@@ -395,6 +499,17 @@ def _render_paper_paragraphs(
             space_after=40,
         )
     )
+    if paper.get("predictionDisclaimer"):
+        paras.append(
+            _p(
+                str(paper["predictionDisclaimer"]),
+                bold=True,
+                italic=True,
+                align="center",
+                size_half_pts=17,
+                space_after=40,
+            )
+        )
     paras.append(_p(f"SAMPLE QUESTION PAPER ({appearing})".strip(), bold=True, align="center", size_half_pts=26, space_after=40))
     paras.append(_p(f"{exam.upper()} — {subject.upper()}", bold=True, align="center", size_half_pts=28, space_after=40))
     paras.append(_p(title, italic=True, align="center", size_half_pts=20, space_after=80))
@@ -477,7 +592,17 @@ def _render_paper_paragraphs(
                 q_num = q.get("number")
                 ans = q.get("correctAnswer") or ""
                 sol = q.get("stepByStepSolution") or ""
-                paras.append(_p(f"Q{q_num}. Answer: {ans}", bold=True, size_half_pts=21, space_before=60, space_after=30))
+                origin_lbl = q.get("originLabel") or (q.get("pyqTrace") or {}).get("originLabel") or (
+                    "Original PYQ" if (q.get("pyqTrace") or {}).get("origin") == "verified_pyq_match" else "AI-generated practice question"
+                )
+                src_refs_q = (q.get("historicalRecord") or (q.get("pyqTrace") or {}).get("historicalRecord") or {}).get("sourceReferences") or []
+                src_note = (
+                    f"[Classification: {origin_lbl} | Source: {'; '.join(str(x) for x in src_refs_q[:2])}]"
+                    if origin_lbl in ("Original PYQ", "Adapted PYQ") and src_refs_q
+                    else (str(q.get("sourceReferenceText") or "") or f"[Classification: {origin_lbl}]")
+                )
+                paras.append(_p(f"Q{q_num}. Answer: {ans}", bold=True, size_half_pts=21, space_before=60, space_after=20))
+                paras.append(_p(src_note, italic=True, size_half_pts=17, space_after=25))
                 if sol:
                     paras.append(_p(f"Marking Scheme / Steps: {sol}", size_half_pts=20, space_after=70))
                 or_q = q.get("orQuestion")

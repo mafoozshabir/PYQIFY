@@ -10,7 +10,7 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
     rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=20261217v23" />
+  <link rel="stylesheet" href="./styles.css?v=20261217v27" />
 </head>
 
 <body>
@@ -32,7 +32,7 @@
       </div>
 
       <div class="topbar-actions">
-        <button id="apiStatusBtn" class="status-pill" type="button" title="Configure Google Gemini API Key">
+        <button id="apiStatusBtn" class="status-pill" type="button" title="Configure Nematron API Key">
           <span class="status-dot" id="apiStatusDot"></span>
           <span id="apiStatusText">Checking API...</span>
         </button>
@@ -116,7 +116,7 @@
         <div class="advanced-drawer-body">
           <div class="control-grid">
             <div class="field">
-              <label for="modelSelect">Gemini AI Model</label>
+              <label for="modelSelect">Nematron AI Model</label>
               <select id="modelSelect"></select>
             </div>
 
@@ -219,7 +219,7 @@
           </div>
           <div class="loading-body">
             <div class="loading-head-row">
-              <h3 id="loadingTitle">Querying Google Search via Gemini API...</h3>
+              <h3 id="loadingTitle">Querying Google Search via Nematron API...</h3>
               <span id="analysisElapsedBadge" class="elapsed-pill">00:00</span>
             </div>
             <p id="loadingSubtitle">Analyzing 15 years of PYQ weightage, blueprint shifts, and recurring concepts.</p>
@@ -313,7 +313,7 @@
             <div class="card-head">
               <div>
                 <h2>Google Search Grounding &amp; Verified Sources</h2>
-                <p class="muted">Live web queries and pages retrieved by Gemini during analysis</p>
+                <p class="muted">Live web queries and pages retrieved by Nematron during analysis</p>
               </div>
             </div>
             <div id="sourcesWrap" class="sources-wrap"></div>
@@ -473,7 +473,7 @@
           <div class="card-head">
             <div>
               <h2>PYQ Bank Studio — Upload &amp; Per-PDF Databases</h2>
-              <p class="muted">Upload 1 or multiple PDFs below. Each PDF builds its own clean, deduplicated Question Database that you can review side-by-side, auto-fix, verify in one stop, or export.</p>
+              <p class="muted">Upload 1 or multiple PDFs, images, text/DOCX files, or a ZIP archive (up to 250 MB). Each document inside is analyzed and builds its own clean, deduplicated Question Database for review, verification, evidence, and export.</p>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:0.5rem;">
               <button id="printPyqReportBtn" class="btn btn-secondary" type="button">Print PYQ Report</button>
@@ -484,10 +484,10 @@
 
           <div class="control-grid">
             <div class="field">
-              <label for="pyqFileInput">Past Paper File(s) — Select or Drag &amp; Drop 1 or Multiple PDFs</label>
+              <label for="pyqFileInput">Past Paper File(s) — Select or Drag &amp; Drop PDFs, Images, Text, DOCX, or a ZIP Archive (up to 250 MB)</label>
               <div id="pyqDropzone" class="pyq-dropzone">
-                <input id="pyqFileInput" type="file" multiple accept=".pdf,image/png,image/jpeg,image/webp,.txt" />
-                <span class="muted small">Drag &amp; drop multiple yearly PDFs here or click above to browse</span>
+                <input id="pyqFileInput" type="file" multiple accept=".pdf,image/png,image/jpeg,image/webp,.txt,.md,.csv,.docx,.zip,application/zip" />
+                <span class="muted small">Drag &amp; drop multiple yearly files or a .zip archive (up to 250 MB) here — every supported document inside the archive is analyzed</span>
               </div>
             </div>
             <div class="field">
@@ -526,12 +526,16 @@
             <div class="advanced-drawer-body">
               <div class="control-grid">
                 <div class="field">
-                  <label for="pyqBatchSizeInput">Batch Size (Pages / Gemini Call)</label>
+                  <label for="pyqBatchSizeInput">Batch Size (Pages / Nematron Call)</label>
                   <input id="pyqBatchSizeInput" type="number" min="1" max="8" value="4" title="Controls dynamic batch chunking (automatically splits smaller on dense/scanned pages)" />
                 </div>
                 <div class="field">
                   <label for="pyqPagesInput">Preview Specific Pages Only</label>
                   <input id="pyqPagesInput" type="text" placeholder="e.g. 1-2 or 1,3 (optional preview only)" />
+                </div>
+                <div class="field">
+                  <label for="pyqOfficialUrlInput">Official Authority Source URL (optional)</label>
+                  <input id="pyqOfficialUrlInput" type="url" placeholder="https://cbseacademic.nic.in/... (leave blank if unconfirmed)" />
                 </div>
               </div>
               <div class="field" style="margin-top:0.75rem;">
@@ -544,6 +548,20 @@
               </div>
             </div>
           </details>
+        </div>
+
+        <!-- Quality & Processing Infrastructure Dashboard -->
+        <div id="qualityDashboardCard" class="card no-print">
+          <div class="card-head">
+            <div>
+              <h2>Quality &amp; Processing Dashboard</h2>
+              <p class="muted" id="qualityDashboardSubtitle">Live extraction quality, verification status, repetition metrics, and infrastructure health.</p>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:0.5rem;">
+              <button id="refreshQualityDashboardBtn" class="btn btn-secondary" type="button">Refresh Dashboard</button>
+            </div>
+          </div>
+          <div id="qualityDashboardBody" class="muted small">Loading quality dashboard...</div>
         </div>
 
         <!-- Live Batch & Page-Level Extraction Coverage Dashboard -->
@@ -579,6 +597,32 @@
             </div>
           </div>
           <div id="pyqStagingBody"></div>
+        </div>
+
+        <!-- Most Repeated Questions with Evidence -->
+        <div id="pyqMostRepeatedCard" class="card no-print">
+          <div class="card-head">
+            <div>
+              <h2>Most Repeated Questions with Evidence</h2>
+              <p class="muted" id="pyqMostRepeatedSubtitle">Repeated questions across all analyzed documents (including ZIP archive contents), with source references and evidence.</p>
+            </div>
+          </div>
+          <div id="pyqMostRepeatedSummary" class="muted small">Upload past papers or a ZIP archive to analyze all documents and surface the most repeated questions with evidence.</div>
+        </div>
+
+        <!-- Post-Extraction Double-Check & Manual Edit Access (ZIP / Batch) -->
+        <div id="pyqPostCheckCard" class="card hidden no-print">
+          <div class="card-head">
+            <div>
+              <h2>Post-Extraction Double-Check &amp; Auto-Fix</h2>
+              <p class="muted" id="pyqPostCheckSubtitle">Every extracted question is re-checked against the source, safe fixes are applied automatically, and anything unresolved can be edited manually.</p>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:0.5rem;">
+              <button id="pyqPostCheckEditFirstBtn" class="btn btn-accent" type="button">Edit Flagged Question</button>
+            </div>
+          </div>
+          <div id="pyqPostCheckSummary" class="small"></div>
+          <div id="pyqPostCheckFlaggedList" class="concept-list" style="margin-top:0.6rem;"></div>
         </div>
 
         <!-- Per-PDF Extracted Databases (Clean, Non-Repetitive Vault Cards) -->
@@ -621,7 +665,7 @@
                   </select>
                 </div>
                 <button id="pyqBankReviewBtn" class="btn btn-primary" type="button" title="Inspect actual PDF pages side-by-side against extracted questions">Review PDF Side-by-Side</button>
-                <button id="pyqFixFlaggedBtn" class="btn btn-accent hidden" type="button" title="Process all flagged questions/diagrams using original PDF pages + Gemini Vision and repair them">Fix Flagged Qs (0)</button>
+                <button id="pyqFixFlaggedBtn" class="btn btn-accent hidden" type="button" title="Process all flagged questions/diagrams using original PDF pages + Nematron Vision and repair them">Fix Flagged Qs (0)</button>
                 <button id="pyqVerifyAllBtn" class="btn btn-secondary" type="button" title="One-Stop: auto-repairs any flagged questions/diagrams in this PDF first, then verifies all clean questions">One-Stop Verify All PDF Qs</button>
                 <button id="pyqDeleteFilteredBtn" class="btn btn-danger-ghost" type="button" title="Delete only questions (and traceability) matching current Source/Status filter">Delete Filtered</button>
               </div>
@@ -712,13 +756,79 @@
     </div>
   </div>
 
-  <!-- Gemini API Key Modal -->
+  <!-- Extracted PYQ Manual Correction Modal -->
+  <div id="pyqEditModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true"
+    aria-labelledby="pyqEditTitle">
+    <div class="modal-card" style="width:min(780px, 100%); max-height:92vh; overflow-y:auto;">
+      <div class="modal-head">
+        <div>
+          <h2 id="pyqEditTitle">Edit Extracted PYQ &amp; Make It Accurate</h2>
+          <p class="muted" id="pyqEditMeta">Correct the extracted question against the original source document.</p>
+        </div>
+        <button id="closePyqEditModalBtn" class="icon-btn" type="button" aria-label="Close editor">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="pyqEditIssues" class="info-box small hidden" style="margin-bottom:0.7rem;"></div>
+        <div class="field">
+          <label for="pyqEditQText">Question Text (English only — remove any Hindi/OCR mistakes)</label>
+          <textarea id="pyqEditQText" rows="5"></textarea>
+        </div>
+        <div class="field">
+          <label for="pyqEditOptions">MCQ Options (one per line — leave blank for subjective questions)</label>
+          <textarea id="pyqEditOptions" rows="4"></textarea>
+        </div>
+        <div class="field">
+          <label for="pyqEditAnswer">Verified / Correct Answer</label>
+          <input id="pyqEditAnswer" type="text" />
+        </div>
+        <div class="field">
+          <label for="pyqEditSolution">Solution / Explanation (optional)</label>
+          <textarea id="pyqEditSolution" rows="3"></textarea>
+        </div>
+        <div class="control-grid">
+          <div class="field">
+            <label for="pyqEditChapter">Chapter</label>
+            <input id="pyqEditChapter" type="text" />
+          </div>
+          <div class="field">
+            <label for="pyqEditTopic">Topic</label>
+            <input id="pyqEditTopic" type="text" />
+          </div>
+          <div class="field">
+            <label for="pyqEditMarks">Marks</label>
+            <input id="pyqEditMarks" type="number" min="0" step="0.5" />
+          </div>
+          <div class="field">
+            <label for="pyqEditYear">Exam Year</label>
+            <input id="pyqEditYear" type="number" min="1990" max="2100" />
+          </div>
+          <div class="field">
+            <label for="pyqEditSetCode">Paper / Set Code</label>
+            <input id="pyqEditSetCode" type="text" placeholder="e.g. 65/1/2" />
+          </div>
+          <div class="field">
+            <label for="pyqEditQNo">Original Question No.</label>
+            <input id="pyqEditQNo" type="text" placeholder="e.g. Q14" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div style="display:flex; gap:0.5rem;">
+          <button id="pyqEditCancelBtn" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="pyqEditSaveFlagBtn" class="btn btn-secondary" type="button">Save &amp; Keep Flagged</button>
+        </div>
+        <button id="pyqEditSaveVerifyBtn" class="btn btn-primary" type="button">Save &amp; Mark Verified</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Nematron API Key Modal -->
   <div id="apiModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true"
     aria-labelledby="apiModalTitle">
     <div class="modal-card">
       <div class="modal-head">
         <div>
-          <h2 id="apiModalTitle">Google Gemini API Configuration</h2>
+          <h2 id="apiModalTitle">Nematron API Configuration</h2>
           <p class="muted">Required for live internet search grounding &amp; custom exam paper generation</p>
         </div>
         <button id="closeModalBtn" class="icon-btn" type="button" aria-label="Close modal">&times;</button>
@@ -726,19 +836,19 @@
 
       <div class="modal-body">
         <div class="info-box">
-          <strong>How it works:</strong> Your Gemini API key is stored locally in your browser's
-          <code>localStorage</code> and used to call Google's <code>generativelanguage.googleapis.com</code> API
+          <strong>How it works:</strong> Your API key is stored locally in your browser's
+          <code>localStorage</code> and used to call the configured model API
           (directly from the browser on GitHub Pages, or via your local Python server if running locally). Get a key at
           <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
         </div>
 
         <div class="field">
-          <label for="apiKeyInput">Gemini API Key</label>
+          <label for="apiKeyInput">Nematron API Key</label>
           <input id="apiKeyInput" type="password" placeholder="AQ... or AIza..." autocomplete="off" />
         </div>
 
         <div id="serverKeyNote" class="muted small hidden">
-          A server-side <code>GEMINI_API_KEY</code> is already configured in your environment. Leaving this field blank
+          A server-side <code>NEMOTRON_API_KEY</code> (or legacy <code>GEMINI_API_KEY</code>) is already configured in your environment. Leaving this field blank
           uses the server key automatically.
         </div>
       </div>
@@ -829,22 +939,33 @@
           <span id="sbsStatsBadge" class="q-verify-pill verified">0 Questions</span>
         </div>
         <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
-          <button id="sbsFixFlaggedBtn" class="btn btn-accent small hidden" type="button" title="Re-crop diagrams &amp; repair all flagged questions in this PDF using Gemini Vision">Fix Flagged Qs (0)</button>
+          <button id="sbsFixFlaggedBtn" class="btn btn-accent small hidden" type="button" title="Re-crop diagrams &amp; repair all flagged questions in this PDF using Nematron Vision">Fix Flagged Qs (0)</button>
+          <button id="sbsAutoVerifyPdfBtn" class="btn btn-secondary small" type="button" title="Run independent PDF verification comparing extracted text, symbols, equations, options &amp; diagrams against original PDF">Auto-Verify vs PDF</button>
           <button id="sbsVerifyPdfBtn" class="btn btn-primary small" type="button" title="One-Stop: auto-repairs flagged items if any, then marks all clean PDF questions Verified">One-Stop Verify All PDF Qs</button>
           <button id="sbsCloseBtn" class="btn btn-secondary small" type="button">Close (Esc)</button>
         </div>
       </div>
 
       <div class="sbs-toolbar">
-        <div style="display:flex; align-items:center; gap:0.45rem;">
+        <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
           <button id="sbsPrevPageBtn" class="btn btn-secondary small" type="button">&larr; Prev Page</button>
           <span id="sbsPageIndicator" class="small"><strong>Page 1 / 1</strong></span>
           <button id="sbsNextPageBtn" class="btn btn-secondary small" type="button">Next Page &rarr;</button>
+          <span class="sbs-divider" aria-hidden="true"></span>
+          <button id="sbsZoomOutBtn" class="btn btn-secondary small" type="button" title="Zoom out original PDF pages">&minus;</button>
+          <span id="sbsZoomLabel" class="small" style="min-width:3.1rem; text-align:center;"><strong>100%</strong></span>
+          <button id="sbsZoomInBtn" class="btn btn-secondary small" type="button" title="Zoom in original PDF pages">&plus;</button>
+          <button id="sbsZoomResetBtn" class="btn btn-ghost small" type="button" title="Reset PDF zoom to 100%">Reset</button>
         </div>
-        <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+        <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+          <label class="sbs-sync-toggle small" title="Toggle synchronized page scrolling between Original PDF and Extracted Questions">
+            <input id="sbsSyncScrollToggle" type="checkbox" checked />
+            <span>Sync Scroll</span>
+          </label>
+          <button id="sbsNextErrorBtn" class="btn btn-accent small" type="button" title="Jump to next flagged, uncertain, or failed question across pages">Next Error (0)</button>
           <select id="sbsQuestionScopeSelect" aria-label="Extracted question filter">
-            <option value="page">Extracted Questions on This Page</option>
-            <option value="all">All Unique Questions in This PDF</option>
+            <option value="all">All Pages (Continuous Scroll)</option>
+            <option value="page">Current Page Only</option>
           </select>
           <label class="btn btn-ghost small" style="cursor:pointer; margin:0;" title="Link local PDF file if viewing an older import after browser refresh">
             Load Local PDF to View Pages
@@ -855,12 +976,12 @@
 
       <div class="sbs-split-grid">
         <div class="sbs-pane">
-          <div class="sbs-pane-title">Actual PDF Page (Click image to zoom)</div>
-          <div id="sbsPdfPageContainer" class="sbs-pane-body"></div>
+          <div class="sbs-pane-title" id="sbsLeftTitle">Original PDF — Continuous Vertical Pages (Click diagram box or page to inspect)</div>
+          <div id="sbsPdfPageContainer" class="sbs-pane-body sbs-pdf-scroll"></div>
         </div>
         <div class="sbs-pane">
-          <div class="sbs-pane-title" id="sbsRightTitle">Extracted English-Only Questions</div>
-          <div id="sbsQuestionsContainer" class="sbs-pane-body"></div>
+          <div class="sbs-pane-title" id="sbsRightTitle">Extracted Structured Questions &amp; Verification Status</div>
+          <div id="sbsQuestionsContainer" class="sbs-pane-body sbs-questions-scroll"></div>
         </div>
       </div>
     </div>
@@ -869,15 +990,18 @@
   <!-- High-Res Diagram & PYQ Page Lightbox -->
   <div id="diagramLightbox" class="diagram-lightbox hidden no-print" role="dialog" aria-modal="true" aria-label="Diagram Zoom Preview">
     <div class="diagram-lightbox-inner">
-      <button id="diagramLightboxClose" class="btn btn-secondary diagram-lightbox-close" type="button">Close (Esc)</button>
-      <img id="diagramLightboxImg" alt="Zoomed diagram preview" />
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:0.45rem;">
+        <span id="diagramLightboxCaption" class="small" style="color:#e2e8f0; font-weight:600;">Enlarged Diagram Preview</span>
+        <button id="diagramLightboxClose" class="btn btn-secondary diagram-lightbox-close" type="button" style="position:static;">Close (Esc)</button>
+      </div>
+      <img id="diagramLightboxImg" alt="Zoomed diagram preview" style="background:#ffffff; border-radius:10px; max-height:82vh; width:auto; max-width:90vw; object-fit:contain; display:block; margin:0 auto;" />
     </div>
   </div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-  <script src="./demo_data.js?v=20261217v23"></script>
-  <script src="./gemini_client.js?v=20261217v23"></script>
-  <script src="./app.js?v=20261217v23"></script>
+  <script src="./demo_data.js?v=20261217v31"></script>
+  <script src="./gemini_client.js?v=20261217v31"></script>
+  <script src="./app.js?v=20261217v31"></script>
 </body>
 
 </html>

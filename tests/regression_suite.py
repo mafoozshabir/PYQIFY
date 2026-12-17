@@ -1314,12 +1314,13 @@ class ExampointRegressionSuite(unittest.TestCase):
         gc_js = (ROOT_DIR / "gemini_client.js").read_text(encoding="utf-8")
         self.assertNotIn("sameCluster", gc_js)
         self.assertIn("!plainText && !b64Data && !renderedPages.length", gc_js)
-        self.assertEqual(srv.CORE_FLASH_MODEL, "gemini-3-flash-preview")
-        self.assertEqual(srv.FAST_LITE_MODEL, "gemini-3.1-flash-lite")
-        self.assertEqual(srv.resolve_stage_model("smart-hybrid", "audit"), "gemini-3-flash-preview")
-        self.assertEqual(srv.resolve_stage_model("smart-hybrid", "ocr"), "gemini-3.1-flash-lite")
-        self.assertEqual(srv.resolve_stage_model("gemini-2.5-flash", "draft"), "gemini-3-flash-preview")
-        self.assertEqual(srv.resolve_stage_model("gemini-2.5-flash-lite", "ocr"), "gemini-3.1-flash-lite")
+        self.assertIn('src="./gemini_client.js', html)
+        self.assertEqual(srv.CORE_FLASH_MODEL, "nemotron-3-flash-preview")
+        self.assertEqual(srv.FAST_LITE_MODEL, "nemotron-3.1-flash-lite")
+        self.assertEqual(srv.resolve_stage_model("smart-hybrid", "audit"), "nemotron-3-flash-preview")
+        self.assertEqual(srv.resolve_stage_model("smart-hybrid", "ocr"), "nemotron-3.1-flash-lite")
+        self.assertEqual(srv.resolve_stage_model("nemotron-2.5-flash", "draft"), "nemotron-3-flash-preview")
+        self.assertEqual(srv.resolve_stage_model("nemotron-2.5-flash-lite", "ocr"), "nemotron-3.1-flash-lite")
 
         writer = PdfWriter()
         font_dict = DictionaryObject(
@@ -1626,6 +1627,1946 @@ class ExampointRegressionSuite(unittest.TestCase):
                 self.assertEqual(cap["status"], 200)
                 self.assertEqual(cap["body"]["repairedCount"], 1)
                 self.assertEqual(cap["body"]["repaired"][0]["verificationStatus"], "verified")
+            finally:
+                srv.PYQ_BANK = orig_bank
+
+    def test_21_math_fingerprints_latex_escapes_crop_norm_and_pdf_rotation(self) -> None:
+        import json
+        import struct
+        import docx_exporter
+        from pypdf import PdfWriter
+        from pypdf.generic import ArrayObject, DecodedStreamObject, NameObject, NumberObject
+
+        # 1. Operator-preserving fingerprints never collide on opposite signs/relations
+        fp_plus = pyq_engine.compute_fingerprint("Find the line x + y = 5 passing through (1, 4).")
+        fp_minus = pyq_engine.compute_fingerprint("Find the line x - y = 5 passing through (1, 4).")
+        fp_lt = pyq_engine.compute_fingerprint("Solve the inequality x < 5 for real x.")
+        fp_gt = pyq_engine.compute_fingerprint("Solve the inequality x > 5 for real x.")
+        self.assertNotEqual(fp_plus, fp_minus)
+        self.assertNotEqual(fp_lt, fp_gt)
+
+        # 2. Extended LaTeX JSON escape repair recovers \boldsymbol, \bmatrix, \tfrac, \rangle safely
+        raw_json = '{"q": "Find \\boldsymbol{a} \\cdot \\boldsymbol{b} for \\bmatrix{1 & 2} and \\tfrac{1}{2} \\rangle"}'
+        fixed_json = docx_exporter.repair_json_latex_escapes(raw_json)
+        parsed = json.loads(fixed_json)
+        self.assertIn("\\boldsymbol", parsed["q"])
+        self.assertIn("\\bmatrix", parsed["q"])
+        self.assertIn("\\tfrac", parsed["q"])
+
+        # 3. PDFKit render handles 90-deg rotation and non-zero CropBox + 0..1 / flipped / tiny crops cleanly
+        writer = PdfWriter()
+        pg = writer.add_blank_page(width=400, height=600)
+        st = DecodedStreamObject()
+        st.set_data(b"q 0.1 0.2 0.8 rg 70 430 80 60 re f Q")
+        pg[NameObject("/Contents")] = writer._add_object(st)
+        pg[NameObject("/CropBox")] = ArrayObject([NumberObject(50), NumberObject(50), NumberObject(350), NumberObject(550)])
+        pg.rotate(90)
+        buf = io.BytesIO()
+        writer.write(buf)
+        png = pyq_engine.render_pdf_page_png(buf.getvalue(), 1, dpi=144)
+        self.assertIsNotNone(png)
+        pw, ph = struct.unpack(">II", png[16:24])
+        self.assertEqual((pw, ph), (1000, 600))
+
+        # Flipped 0..1 float bbox + small 0.6% height crop must succeed instead of silently dropping
+        crop_flipped = pyq_engine.crop_png_normalized(png, [0.42, 0.52, 0.12, 0.18])
+        crop_small = pyq_engine.crop_png_normalized(png, [100, 100, 106, 180])
+        self.assertIsNotNone(crop_flipped)
+        self.assertIsNotNone(crop_small)
+        self.assertEqual(crop_flipped[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_22_real_multipage_pdf_tables_diagrams_sections_and_continuation(self) -> None:
+        import json
+        from email.message import Message
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+        import server as srv
+
+        # Build a realistic 4-page examination PDF:
+        # Page 1: Section A Q1 (diagram + inline MCQ) + Q1(Section B) section restart test
+        # Page 2: Section C Q14 with tabular data + secondary OR diagram
+        # Page 3: Assertion-Reason + start of Case Study Q36
+        # Page 4: Continuation of Case Study Q36 across batch boundary + scanned graphic page (no embedded text)
+        w = PdfWriter()
+        font_ref = w._add_object(
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }
+            )
+        )
+        res_dict = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})})
+
+        def _add_page(lines_txt: list[str], draw_cmd: bytes = b"") -> None:
+            pg = w.add_blank_page(width=595, height=842)
+            pg[NameObject("/Resources")] = res_dict
+            stream = DecodedStreamObject()
+            parts = []
+            if draw_cmd:
+                parts.append(draw_cmd)
+            parts.append(b"BT /F1 11 Tf")
+            y = 780
+            for ln in lines_txt:
+                safe_ln = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                parts.append(f"1 0 0 1 48 {y} Tm ({safe_ln}) Tj".encode("latin-1", "replace"))
+                y -= 18
+            parts.append(b"ET")
+            stream.set_data(b"\n".join(parts))
+            pg[NameObject("/Contents")] = w._add_object(stream)
+
+        _add_page(
+            [
+                "SECTION A",
+                "1. Find equivalent resistance across AB in the circuit shown. [1 Mark]",
+                "(A) 2 ohm (B) 4 ohm (C) 6 ohm (D) 8 ohm",
+                "SECTION B",
+                "1. Show that f(x) = x^2 - 1 is not injective on R. [2 Marks]",
+            ],
+            draw_cmd=b"q 0 0 0 rg 100 500 180 90 re S Q",
+        )
+        _add_page(
+            [
+                "SECTION C",
+                "14. Compare dielectric constants k1=2, k2=4 in the table and find net capacitance.",
+            ],
+            draw_cmd=b"q 0.1 0.1 0.7 rg 90 420 220 110 re f Q",
+        )
+        _add_page(
+            [
+                "36. Case Study: A circular coil carries steady current I = 5 A.",
+                "(i) State Biot-Savart law in vector form.",
+            ]
+        )
+        # Page 4 intentionally has zero embedded text (scanned image simulation + continuation!)
+        _add_page([], draw_cmd=b"q 0.8 0.1 0.1 rg 120 520 150 90 re f Q")
+
+        pdf_buf = io.BytesIO()
+        w.write(pdf_buf)
+        pdf_bytes = pdf_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank = pyq_engine.PyqBank(Path(tmpdir) / "multipage_upgrade.db")
+            insp = bank.inspect_pdf_pages(pdf_bytes)
+            self.assertEqual(insp["totalPages"], 4)
+            self.assertFalse(insp["pages"][0]["isScanned"])
+            self.assertTrue(insp["pages"][3]["isScanned"])
+
+            # Verify deterministic section + horizontal MCQ option parsing on Page 1 text
+            det_p1 = pyq_engine.fallback_extract_bilingual_page_text(insp["pages"][0]["text"], "Page 1")
+            self.assertEqual(len(det_p1), 2)
+            self.assertEqual(det_p1[0]["sectionLabel"], "Section A")
+            self.assertEqual(len(det_p1[0]["options"]), 4)
+            self.assertEqual(det_p1[1]["sectionLabel"], "Section B")
+
+            job_info = bank.start_or_resume_extraction_job(
+                filename="CBSE_Physics_Hybrid_Test.pdf",
+                raw_bytes=pdf_bytes,
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Physics",
+                exam_year=2025,
+                paper_set_code="55/1/1",
+                batch_size=3,
+            )
+            job_id = job_info["job"]["jobId"]
+
+            # Simulate Hybrid Vision extraction across two batches: Pages [1,2,3] then Page [4] (cross-batch continuation + scanned)
+            def _mock_llm_batch(page_inputs: list[dict]) -> dict:
+                # Digital pages must ALSO carry rendered imageBytes!
+                for pi in page_inputs:
+                    self.assertIsNotNone(pi.get("imageBytes"), f"Missing imageBytes on Page {pi['pageNumber']}")
+                pages_out = []
+                for pi in page_inputs:
+                    pn = pi["pageNumber"]
+                    if pn == 1:
+                        pages_out.append({
+                            "pageNumber": 1,
+                            "questions": [
+                                {
+                                    "originalQNo": "Q1",
+                                    "sectionLabel": "Section A",
+                                    "questionText": "Find equivalent resistance across AB in the circuit shown.",
+                                    "chapter": "Current Electricity",
+                                    "marks": 1,
+                                    "questionType": "MCQ",
+                                    "options": ["(A) 2 Ω", "(B) 4 Ω", "(C) 6 Ω", "(D) 8 Ω"],
+                                    "hasDiagramOrTable": True,
+                                    "diagramBBox": [220, 140, 420, 520],
+                                    "optionDiagrams": [{"label": "(A)", "bbox": [430, 120, 490, 220]}],
+                                    "diagramDescription": "Resistor network AB",
+                                    "extractionConfidence": 0.96,
+                                },
+                                {
+                                    "originalQNo": "Q1",
+                                    "sectionLabel": "Section B",
+                                    "questionText": "Show that f(x) = x^2 - 1 is not injective on R.",
+                                    "chapter": "Relations and Functions",
+                                    "marks": 2,
+                                    "questionType": "Very Short Answer",
+                                    "extractionConfidence": 0.95,
+                                },
+                            ],
+                        })
+                    elif pn == 2:
+                        pages_out.append({
+                            "pageNumber": 2,
+                            "questions": [{
+                                "originalQNo": "Q14",
+                                "sectionLabel": "Section C",
+                                "questionText": "Compare dielectric slabs using table data and find net capacitance.",
+                                "chapter": "Electrostatics",
+                                "marks": 3,
+                                "questionType": "Short Answer",
+                                "tableMarkdown": "| Slab | Dielectric k |\n| --- | --- |\n| S1 | 2 |\n| S2 | 4 |",
+                                "hasDiagramOrTable": True,
+                                "diagramBBox": [250, 140, 450, 560],
+                                "secondaryDiagrams": [{"label": "OR Fig", "bbox": [480, 140, 620, 520], "description": "Series capacitors"}],
+                                "extractionConfidence": 0.95,
+                            }],
+                        })
+                    elif pn == 3:
+                        pages_out.append({
+                            "pageNumber": 3,
+                            "questions": [{
+                                "originalQNo": "Q36",
+                                "sectionLabel": "Section E",
+                                "questionText": "Case Study: A circular coil carries steady current I = 5 A.\n(i) State Biot-Savart law.",
+                                "chapter": "Moving Charges and Magnetism",
+                                "marks": 4,
+                                "questionType": "Case Study",
+                                "continuesToNextPage": True,
+                                "extractionConfidence": 0.94,
+                            }],
+                        })
+                return {"pages": pages_out, "truncated": False}
+
+            def _mock_llm_single(txt, img_bytes, mtype, pref, pnum):
+                self.assertIsNotNone(img_bytes)
+                self.assertEqual(pnum, 4)
+                return {
+                    "pages": [{
+                        "pageNumber": 4,
+                        "questions": [{
+                            "originalQNo": "Q36",
+                            "sectionLabel": "Section E",
+                            "questionText": "(ii) Find magnetic field at the center for R = 10 cm.",
+                            "chapter": "Moving Charges and Magnetism",
+                            "marks": 4,
+                            "questionType": "Case Study",
+                            "hasDiagramOrTable": True,
+                            "diagramBBox": [220, 180, 410, 520],
+                            "continuesFromPreviousPage": True,
+                            "extractionConfidence": 0.94,
+                        }],
+                    }],
+                    "truncated": False,
+                }
+
+            bank.process_extraction_batch(
+                job_id=job_id,
+                page_numbers=[1, 2, 3],
+                approve_clean=True,
+                llm_batch_fn=_mock_llm_batch,
+                llm_page_fn=_mock_llm_single,
+            )
+            b2 = bank.process_extraction_batch(
+                job_id=job_id,
+                page_numbers=[4],
+                approve_clean=True,
+                llm_batch_fn=_mock_llm_batch,
+                llm_page_fn=_mock_llm_single,
+            )
+
+            self.assertEqual(b2["job"]["status"], "completed")
+            self.assertEqual(b2["coverage"]["coveragePercent"], 100.0)
+
+            rows = bank.list_questions(exam_name="12th CBSE", subject="Physics", limit=50)
+            # Section A Q1 + Section B Q1 + Q14 + merged cross-batch Q36 => exactly 4 unique items!
+            self.assertEqual(len(rows), 4)
+
+            q1_a = next(r for r in rows if r["originalQNo"] == "Q1" and r["sectionLabel"] == "Section A")
+            self.assertTrue(q1_a["diagramAssetPath"].startswith("source_archives/crops/"))
+            self.assertTrue(len(q1_a["optionDiagrams"]) == 1 and q1_a["optionDiagrams"][0].get("assetPath"))
+
+            q14 = next(r for r in rows if r["originalQNo"] == "Q14")
+            self.assertIn("| Slab | Dielectric k |", q14["tableMarkdown"])
+            self.assertEqual(len(q14["secondaryDiagrams"]), 1)
+
+            q36 = next(r for r in rows if r["originalQNo"] == "Q36")
+            self.assertIn("(i) State Biot-Savart law", q36["questionText"])
+            self.assertIn("(ii) Find magnetic field", q36["questionText"])
+            self.assertIn("Page 3", q36["pageRef"])
+            self.assertIn("Page 4", q36["pageRef"])
+            self.assertTrue(q36["diagramImage"].startswith("data:image/png;base64,"))
+
+            # Verify GET /api/pyq/asset serves saved crop bytes cleanly and blocks traversal
+            self.assertIsNotNone(bank.get_crop_asset_bytes(q1_a["diagramAssetPath"]))
+            self.assertIsNone(bank.get_crop_asset_bytes("../server.py"))
+
+            orig_bank = srv.PYQ_BANK
+            srv.PYQ_BANK = bank
+            try:
+                # Confirm preview_document_extraction renders & attaches crops on digital+scanned pages too
+                h = srv.ExampointHandler.__new__(srv.ExampointHandler)
+                h.path = f"/api/pyq/asset?path={q1_a['diagramAssetPath']}"
+                out_headers = []
+                out_body = io.BytesIO()
+                h.send_response = lambda code: out_headers.append(code)
+                h.send_header = lambda k, v: None
+                h.end_headers = lambda: None
+                h.wfile = out_body
+                h.do_GET()
+                self.assertEqual(out_headers[0], 200)
+                self.assertEqual(out_body.getvalue()[:8], b"\x89PNG\r\n\x1a\n")
+            finally:
+                srv.PYQ_BANK = orig_bank
+
+    def test_23_cbse_physics_maths_diagram_preservation_fallback_and_math(self) -> None:
+        import base64
+        import re
+        import struct
+        import zipfile
+        import docx_exporter
+        import verifiers
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        # 1. Math notation preservation: negative signs, Unicode minus \u2212, \tfrac/\dfrac, nested fractions, degrees
+        s1 = docx_exporter.normalize_math_text(
+            r"Charge e = -1.6 \times 10^{-19} C, decay I = I_0 e^{-\lambda t}, C = \tfrac{1}{2}CV^2, angle \theta = 30^{\circ}."
+        )
+        self.assertIn("-1.6 × 10⁻¹⁹", s1)
+        self.assertIn("1/2", s1)
+        self.assertIn("30°", s1)
+        self.assertNotIn("\\circ", s1)
+        s_neg = docx_exporter.normalize_math_text("Evaluate 10^\u22126 and \\dfrac{\\frac{1}{2}x}{x^2 + 1} and \\int_{-1}^{1} x^{-2} dx")
+        self.assertIn("10⁻⁶", s_neg)
+        self.assertIn("(1/2x)/(x² + 1)", s_neg)
+        self.assertIn("x⁻²", s_neg)
+
+        # 2. Build realistic 2-page CBSE Class 12 Physics PDF with vector Wheatstone circuit & colliding/missing diagram tests
+        w_phy = PdfWriter()
+        fref = w_phy._add_object(
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }
+            )
+        )
+        rdict = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): fref})})
+
+        def _mk_page(writer_obj, lines_list, vec_bytes):
+            p = writer_obj.add_blank_page(width=595, height=842)
+            p[NameObject("/Resources")] = rdict
+            st = DecodedStreamObject()
+            cmds = [vec_bytes, b"BT /F1 11 Tf"]
+            yy = 780
+            for ln in lines_list:
+                esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                cmds.append(f"1 0 0 1 50 {yy} Tm ({esc}) Tj".encode("latin-1", "replace"))
+                yy -= 18
+            cmds.append(b"ET")
+            st.set_data(b"\n".join(cmds))
+            p[NameObject("/Contents")] = writer_obj._add_object(st)
+
+        # Page 1: wide horizontal circuit box (y bottom=480..580 -> top y_norm ~ 311..430, x=80..480)
+        _mk_page(
+            w_phy,
+            [
+                "SECTION A",
+                "1. Find the current through the galvanometer G in the Wheatstone circuit shown. [1 Mark]",
+                "(A) 0 A  (B) 1 A  (C) 2 A  (D) 4 A",
+            ],
+            b"q 0 0 0 RG 2 w 90 500 380 80 re S 90 500 m 470 580 l S 280 500 m 280 580 l S Q",
+        )
+        # Page 2: Q8 (diagram mentioned, missing bbox) + Q9/Q10 (colliding bboxes)
+        _mk_page(
+            w_phy,
+            [
+                "8. Trace the path of rays through the prism shown in the figure. [2 Marks]",
+                "9. Find equivalent capacitance across XY in the given circuit. [2 Marks]",
+                "10. Sketch the V-I characteristic graph shown for a p-n junction diode. [2 Marks]",
+            ],
+            b"q 0 0 0 RG 2 w 110 610 120 70 re S 110 380 180 90 re S Q",
+        )
+        p_buf = io.BytesIO()
+        w_phy.write(p_buf)
+        phy_pdf = p_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank = pyq_engine.PyqBank(Path(tmpdir) / "cbse_phy_math.db")
+            job = bank.start_or_resume_extraction_job(
+                filename="CBSE_Class12_Physics_2025.pdf",
+                raw_bytes=phy_pdf,
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Physics",
+                exam_year=2025,
+                paper_set_code="55/1/1",
+                batch_size=2,
+            )
+
+            def _mock_phy_batch(page_inputs: list[dict]) -> dict:
+                # Visual pages should render cleanly at high resolution (>= 2000 px wide at 300 DPI or >= 1800)
+                return {
+                    "truncated": False,
+                    "pages": [
+                        {
+                            "pageNumber": 1,
+                            "questions": [
+                                {
+                                    "originalQNo": "Q1",
+                                    "sectionLabel": "Section A",
+                                    "questionText": "Find the current through galvanometer G with e = -1.6 \\times 10^{-19} C.",
+                                    "chapter": "Current Electricity",
+                                    "topic": "Wheatstone Bridge",
+                                    "marks": 1,
+                                    "questionType": "MCQ",
+                                    "options": ["(A) 0 A", "(B) 1 A", "(C) 2 A", "(D) 4 A"],
+                                    "hasDiagramOrTable": True,
+                                    "diagramBBox": [290, 130, 440, 820],
+                                    "svgDiagram": "<svg><rect width='10' height='10'/></svg>",  # must be suppressed when real crop exists!
+                                    "diagramDescription": "Wheatstone bridge circuit with terminals",
+                                    "extractionConfidence": 0.96,
+                                }
+                            ],
+                        },
+                        {
+                            "pageNumber": 2,
+                            "questions": [
+                                {
+                                    "originalQNo": "Q8",
+                                    "sectionLabel": "Section B",
+                                    "questionText": "Trace the path of rays through the prism shown in the figure.",
+                                    "chapter": "Ray Optics",
+                                    "marks": 2,
+                                    "hasDiagramOrTable": True,
+                                    "diagramBBox": None,  # Unreliable/missing bbox -> must retain fallback crop & flag!
+                                    "extractionConfidence": 0.93,
+                                },
+                                {
+                                    "originalQNo": "Q9",
+                                    "sectionLabel": "Section B",
+                                    "questionText": "Find equivalent capacitance across XY in the given circuit.",
+                                    "chapter": "Electrostatic Potential and Capacitance",
+                                    "marks": 2,
+                                    "hasDiagramOrTable": True,
+                                    "diagramBBox": [420, 160, 580, 520],  # Collides with Q10!
+                                    "extractionConfidence": 0.93,
+                                },
+                                {
+                                    "originalQNo": "Q10",
+                                    "sectionLabel": "Section B",
+                                    "questionText": "Sketch the V-I characteristic graph shown for a p-n junction diode.",
+                                    "chapter": "Semiconductor Electronics",
+                                    "marks": 2,
+                                    "hasDiagramOrTable": True,
+                                    "diagramBBox": [425, 165, 585, 525],  # Collides with Q9!
+                                    "extractionConfidence": 0.93,
+                                },
+                            ],
+                        },
+                    ],
+                }
+
+            bank.process_extraction_batch(
+                job_id=job["job"]["jobId"],
+                page_numbers=[1, 2],
+                approve_clean=True,
+                llm_batch_fn=_mock_phy_batch,
+            )
+
+            rows = bank.list_questions(exam_name="12th CBSE", subject="Physics", limit=20)
+            self.assertEqual(len(rows), 4)
+            q1 = next(r for r in rows if r["originalQNo"] == "Q1")
+            q8 = next(r for r in rows if r["originalQNo"] == "Q8")
+            q9 = next(r for r in rows if r["originalQNo"] == "Q9")
+            q10 = next(r for r in rows if r["originalQNo"] == "Q10")
+
+            # Q1: original diagram crop preserved, AI svgDiagram suppressed, negative exponent preserved
+            self.assertTrue(q1["diagramImage"].startswith("data:image/png;base64,"))
+            self.assertEqual(q1["svgDiagram"], "")
+            self.assertIn("-1.6 × 10⁻¹⁹", q1["questionText"])
+
+            # Q8: missing bbox retained original page crop AND flagged
+            self.assertTrue(q8["diagramImage"].startswith("data:image/png;base64,"))
+            self.assertEqual(q8["verificationStatus"], "flagged_uncertain")
+            self.assertIn("retained original page crop", q8["reviewReason"].lower())
+
+            # Q9 & Q10: colliding same-page bboxes detected and flagged
+            self.assertEqual(q9["verificationStatus"], "flagged_uncertain")
+            self.assertEqual(q10["verificationStatus"], "flagged_uncertain")
+            self.assertIn("colliding diagram", q9["reviewReason"].lower())
+
+            # 3. Verified PYQ original diagram crop links automatically onto generated sample paper & exports proportionally in DOCX
+            sample_paper = {
+                "paperTitle": "CBSE Class 12 Physics Sample Paper",
+                "exam": "12th CBSE",
+                "subject": "Physics",
+                "qpCode": "55/1/A",
+                "durationMinutes": 180,
+                "maxMarks": 70,
+                "sections": [
+                    {
+                        "sectionName": "Section A",
+                        "questions": [
+                            {
+                                "number": 1,
+                                "type": "MCQ",
+                                "marks": 1,
+                                "chapter": "Current Electricity",
+                                "topic": "Wheatstone Bridge",
+                                "questionText": "Find the current through galvanometer G with e = -1.6 × 10⁻¹⁹ C.",
+                                "options": ["(A) 0 A", "(B) 1 A", "(C) 2 A", "(D) 4 A"],
+                                "correctAnswer": "(A) 0 A",
+                                "stepByStepSolution": "Balanced Wheatstone bridge gives I_G = 0 A.",
+                                "svgDiagram": "<svg><line x1='0' y1='0' x2='10' y2='10'/></svg>",
+                            }
+                        ],
+                    }
+                ],
+            }
+            audit_res = verifiers.audit_and_score_paper_quality(sample_paper, pyq_bank=bank, is_board_standard=False)
+            q_sample = sample_paper["sections"][0]["questions"][0]
+            self.assertEqual(audit_res["verificationStats"]["verifiedPyqBankMatches"], 1)
+            # Original diagram crop attached cleanly & AI SVG cleared
+            self.assertTrue(q_sample["diagramImage"].startswith("data:image/png;base64,"))
+            self.assertEqual(q_sample["svgDiagram"], "")
+
+            docx_bytes = docx_exporter.build_papers_docx_bytes([sample_paper], include_solutions=True)
+            with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
+                names = zf.namelist()
+                self.assertIn("word/media/image1.png", names)
+                img_b = zf.read("word/media/image1.png")
+                px_w, px_h = struct.unpack(">II", img_b[16:24])
+                doc_xml = zf.read("word/document.xml").decode("utf-8")
+                m_ext = re.search(r'<wp:extent cx="(\d+)" cy="(\d+)"/>', doc_xml)
+                self.assertIsNotNone(m_ext)
+                cx, cy = int(m_ext.group(1)), int(m_ext.group(2))
+                # Word EMU aspect ratio must match PNG pixel aspect ratio closely (no squashing!)
+                self.assertAlmostEqual(cx / cy, px_w / px_h, delta=0.05)
+
+        # 4. Verify frontend math HTML formatter & proportional CSS aspect-ratio locks exist
+        app_js_src = (ROOT_DIR / "app.js").read_text(encoding="utf-8")
+        css_src = (ROOT_DIR / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("function formatMathHtml(", app_js_src)
+        self.assertIn("width: auto !important;", css_src)
+        self.assertIn("height: auto !important;", css_src)
+
+        # 5. CBSE Class 12 Mathematics PDF test: bounded-area graph + LPP table + negative integral limits & vector notation
+        w_math = PdfWriter()
+        mfref = w_math._add_object(
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }
+            )
+        )
+        mrdict = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): mfref})})
+        _mk_page(
+            w_math,
+            [
+                "SECTION D",
+                "33. Find the area bounded by y^2 = 4x and x = 3 shown in the graph. [5 Marks]",
+                "34. Solve the LPP graphically using the feasible corner-point table. [5 Marks]",
+            ],
+            b"q 0 0 0 RG 1.8 w 100 450 m 340 450 l S 120 420 m 120 620 l S 120 450 220 120 re S Q",
+        )
+        m_buf = io.BytesIO()
+        w_math.write(m_buf)
+        with tempfile.TemporaryDirectory() as tmpmath:
+            mbank = pyq_engine.PyqBank(Path(tmpmath) / "cbse_math.db")
+            mjob = mbank.start_or_resume_extraction_job(
+                filename="CBSE_Class12_Maths_2025.pdf",
+                raw_bytes=m_buf.getvalue(),
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Mathematics",
+                exam_year=2025,
+                paper_set_code="65/1/1",
+                batch_size=2,
+            )
+
+            def _mock_math_batch(page_inputs: list[dict]) -> dict:
+                return {
+                    "truncated": False,
+                    "pages": [
+                        {
+                            "pageNumber": 1,
+                            "questions": [
+                                {
+                                    "originalQNo": "Q33",
+                                    "sectionLabel": "Section D",
+                                    "questionText": "Evaluate \\int_{-1}^{3} f^{-1}(x) dx and \\overrightarrow{AB} bounded as shown in the graph.",
+                                    "chapter": "Applications of Integrals",
+                                    "marks": 5,
+                                    "hasDiagramOrTable": True,
+                                    "diagramBBox": [220, 150, 480, 620],
+                                    "diagramDescription": "Parabola y^2 = 4x shaded region from x=0 to x=3",
+                                    "extractionConfidence": 0.96,
+                                },
+                                {
+                                    "originalQNo": "Q34",
+                                    "sectionLabel": "Section D",
+                                    "questionText": "Solve the LPP Z = 3x - 4y using the feasible corner-point table.",
+                                    "chapter": "Linear Programming",
+                                    "marks": 5,
+                                    "tableMarkdown": "| Corner Point | Z = 3x - 4y |\n| --- | --- |\n| (0, 0) | 0 |\n| (5, 0) | 15 |",
+                                    "hasDiagramOrTable": True,
+                                    "extractionConfidence": 0.95,
+                                },
+                            ],
+                        }
+                    ],
+                }
+
+            mbank.process_extraction_batch(
+                job_id=mjob["job"]["jobId"],
+                page_numbers=[1],
+                approve_clean=True,
+                llm_batch_fn=_mock_math_batch,
+            )
+            mrows = mbank.list_questions(exam_name="12th CBSE", subject="Mathematics", limit=20)
+            self.assertEqual(len(mrows), 2)
+            mq33 = next(r for r in mrows if r["originalQNo"] == "Q33")
+            mq34 = next(r for r in mrows if r["originalQNo"] == "Q34")
+            self.assertIn("f⁻¹(x)", mq33["questionText"])
+            self.assertIn("AB⃗", mq33["questionText"])
+            self.assertTrue(mq33["diagramImage"].startswith("data:image/png;base64,"))
+            self.assertEqual(mq33["verificationStatus"], "verified")
+            self.assertIn("| Corner Point | Z = 3x - 4y |", mq34["tableMarkdown"])
+            self.assertEqual(mq34["verificationStatus"], "verified")
+
+            # Verify DOCX export handles BOTH JPEG data URLs and Markdown tables cleanly
+            math_paper = {
+                "paperTitle": "CBSE Class 12 Maths Practice Paper",
+                "exam": "12th CBSE",
+                "subject": "Mathematics",
+                "qpCode": "65/1/A",
+                "durationMinutes": 180,
+                "maxMarks": 80,
+                "sections": [
+                    {
+                        "sectionName": "Section D",
+                        "questions": [
+                            {
+                                "number": 33,
+                                "type": "Long Answer",
+                                "marks": 5,
+                                "chapter": "Applications of Integrals",
+                                "questionText": mq33["questionText"],
+                                "diagramImage": mq33["diagramImage"],
+                                "correctAnswer": "8 sq. units",
+                                "stepByStepSolution": "Area = 2 ∫ 2√x dx.",
+                            },
+                            {
+                                "number": 34,
+                                "type": "Long Answer",
+                                "marks": 5,
+                                "chapter": "Linear Programming",
+                                "questionText": mq34["questionText"],
+                                "tableMarkdown": mq34["tableMarkdown"],
+                                "correctAnswer": "Max Z = 15 at (5, 0)",
+                                "stepByStepSolution": "Evaluate Z at corner points.",
+                            },
+                        ],
+                    }
+                ],
+            }
+            mdocx = docx_exporter.build_papers_docx_bytes([math_paper], include_solutions=True)
+            with zipfile.ZipFile(io.BytesIO(mdocx), "r") as zf:
+                mxml = zf.read("word/document.xml").decode("utf-8")
+                self.assertIn("word/media/image1.png", zf.namelist())
+                self.assertIn("Corner Point", mxml)
+
+    def test_24_independent_pdf_verifier_all_11_checks_retries_and_history(self) -> None:
+        import json
+        from email.message import Message
+        import pdf_verifier
+        import server as srv
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        # Build a realistic 4-page CBSE examination PDF containing Physics & Maths content + figures
+        w = PdfWriter()
+        fref = w._add_object(
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }
+            )
+        )
+        rdict = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): fref})})
+
+        def _add_p(lines_in: list[str], vec: bytes = b"") -> None:
+            pg = w.add_blank_page(width=595, height=842)
+            pg[NameObject("/Resources")] = rdict
+            st = DecodedStreamObject()
+            parts = [vec] if vec else []
+            parts.append(b"BT /F1 11 Tf")
+            yy = 780
+            for ln in lines_in:
+                esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                parts.append(f"1 0 0 1 48 {yy} Tm ({esc}) Tj".encode("latin-1", "replace"))
+                yy -= 18
+            parts.append(b"ET")
+            st.set_data(b"\n".join(parts))
+            pg[NameObject("/Contents")] = w._add_object(st)
+
+        # Page 1: Q1 (clean MCQ + unit + symbol + equation) + Q2 (printed on PDF, will be omitted to test missing question)
+        _add_p([
+            "SECTION A",
+            "1. A capacitor of 4 uF is charged to 200 V. Find stored energy for x + 2 = 6. [1 Mark]",
+            "(A) 0.08 J  (B) 0.16 J  (C) 0.04 J  (D) 0.32 J",
+            "2. State Gauss law in electrostatics for closed surface integral. [1 Mark]",
+        ])
+        # Page 2: Q3 (circuit figure + subpart (i) & (ii) + table) + Q4 (another figure to collide with)
+        _add_p(
+            [
+                "SECTION B",
+                "3. In the given circuit find equivalent resistance. [3 Marks]",
+                "(i) Find current in 5 ohm resistor. (ii) Find potential difference across battery.",
+                "Refer to the following table of resistor tolerances.",
+                "4. Draw the V-I graph shown for a solar cell. [2 Marks]",
+            ],
+            vec=b"q 0 0 0 RG 2 w 80 560 220 80 re S 80 340 180 70 re S Q",
+        )
+        # Page 3: Scanned image-only page (no embedded text) -> tests Uncertain status
+        _add_p([], vec=b"q 0 0 0 RG 2 w 100 500 200 90 re S Q")
+        # Page 4: Clean Math problem for page ordering
+        _add_p([
+            "5. Evaluate integral of sin(x) from 0 to pi/2. [2 Marks]",
+        ])
+        pbuf = io.BytesIO()
+        w.write(pbuf)
+        pdf_bytes = pbuf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank = pyq_engine.PyqBank(Path(tmpdir) / "verif_engine.db")
+            # Archive PDF via job start
+            bank.start_or_resume_extraction_job(
+                filename="CBSE_Verify_Audit_2025.pdf",
+                raw_bytes=pdf_bytes,
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Physics",
+                exam_year=2025,
+                paper_set_code="55/2/1",
+            )
+
+            # Seed deliberately flawed extracted records alongside clean Q1 and scanned Q99
+            bad_items = [
+                # Q1: deliberately broken numerical value (400 instead of 200), wrong unit (F instead of uF), wrong equation (x-2=6), missing option (D) -> recoverable on retry!
+                {
+                    "originalQNo": "Q1",
+                    "sectionLabel": "Section A",
+                    "questionText": "A capacitor of 4 F is charged to 400 V. Find stored energy for x - 2 = 6",
+                    "questionType": "MCQ",
+                    "options": ["(A) 0.08 J", "(B) 0.16 J", "(C) 0.04 J"],
+                    "marks": 1,
+                    "pageNumber": 1,
+                    "pageRef": "Page 1",
+                    "extractionConfidence": 0.99,  # extractor falsely confident!
+                },
+                # Q3: missing subpart (ii), truncated tail, missing diagram, missing table, colliding bbox with Q4!
+                {
+                    "originalQNo": "Q3",
+                    "sectionLabel": "Section B",
+                    "questionText": "In the given circuit find equivalent resistance.\n(i) Find current in 5 ohm resistor and",
+                    "marks": 3,
+                    "pageNumber": 2,
+                    "pageRef": "Page 2",
+                    "hasDiagramOrTable": True,
+                    "diagramBBox": [500, 120, 620, 440],
+                },
+                # Q4: colliding bbox with Q3 + unresolved bad crop
+                {
+                    "originalQNo": "Q4",
+                    "sectionLabel": "Section B",
+                    "questionText": "Draw the V-I graph shown for a solar cell.",
+                    "marks": 2,
+                    "pageNumber": 2,
+                    "pageRef": "Page 2",
+                    "hasDiagramOrTable": True,
+                    "diagramBBox": [505, 125, 625, 445],
+                },
+                # Q6 (scanned page 3): clean text claim with zero embedded text & no independent OCR -> Uncertain
+                {
+                    "originalQNo": "Q6",
+                    "sectionLabel": "Section C",
+                    "questionText": "Explain principle of a moving coil galvanometer.",
+                    "marks": 3,
+                    "pageNumber": 3,
+                    "pageRef": "Page 3",
+                },
+                # Q5 (page 4): out-of-order after Q6!
+                {
+                    "originalQNo": "Q5",
+                    "sectionLabel": "Section C",
+                    "questionText": "Evaluate integral of sin(x) from 0 to pi/2.",
+                    "marks": 2,
+                    "pageNumber": 4,
+                    "pageRef": "Page 4",
+                },
+            ]
+            bank.add_questions(
+                [{**it, "examYear": 2025} for it in bad_items],
+                default_board="CBSE",
+                default_exam="12th CBSE",
+                default_subject="Physics",
+                default_source_pdf="CBSE_Verify_Audit_2025.pdf",
+                auto_verify_clean=True,  # Even though extraction auto-approved, separate verifier must catch everything!
+            )
+
+            verifier = pdf_verifier.PdfVerificationEngine(bank)
+
+            # A. First verify max_retries=0 exposes "Needs reprocessing" accurately + catches missing Q2 & out-of-order Q5
+            dry_run = verifier.verify_pdf_extraction(
+                source_pdf="CBSE_Verify_Audit_2025.pdf",
+                exam_name="12th CBSE",
+                subject="Physics",
+                max_retries=0,
+            )
+            self.assertGreaterEqual(dry_run["statusCounts"][pdf_verifier.VERIFY_STATUS_NEEDS_REPROCESS], 2)
+            self.assertEqual(dry_run["statusCounts"][pdf_verifier.VERIFY_STATUS_UNCERTAIN], 1)
+            self.assertGreaterEqual(dry_run["statusCounts"][pdf_verifier.VERIFY_STATUS_FAILED], 1)
+            self.assertTrue(any(m["originalQNo"] == "Q2" for m in dry_run["missingQuestionsInPdf"]))
+            self.assertTrue(any("Out-of-order numbering" in n["message"] for n in dry_run["numberingAndPageOrderIssues"]))
+
+            # B. Run reprocessing with retries=2:
+            #    - Attempt 1 on Q1 returns unsupported bogus mutation (wrong value 999) -> MUST BE REJECTED & logged
+            #    - Attempt 2 on Q1 returns exact source-backed text + 4 options -> MUST BE APPLIED & become "Verified"
+            #    - Q3 remains unfixed -> must end in "Failed verification" (never silently accepted!)
+            q1_attempts = {"n": 0}
+
+            def _targeted_reprocess(rec, page_png, reg_png, reg_text, issues, attempt):
+                self.assertIsNotNone(page_png)
+                if rec["originalQNo"] == "Q1":
+                    q1_attempts["n"] += 1
+                    if attempt == 1:
+                        # Unsupported hallucinated mutation: 999 instead of 200 -> must be rejected!
+                        return {
+                            "questionText": "A capacitor of 4 μF is charged to 999 V. Find stored energy for x + 2 = 6.",
+                            "options": ["(A) 0.08 J", "(B) 0.16 J", "(C) 0.04 J", "(D) 0.32 J"],
+                            "evidenceSupported": True,
+                        }
+                    return {
+                        "questionText": "A capacitor of 4 μF is charged to 200 V. Find stored energy for x + 2 = 6.",
+                        "options": ["(A) 0.08 J", "(B) 0.16 J", "(C) 0.04 J", "(D) 0.32 J"],
+                        "evidenceSupported": True,
+                    }
+                return {}
+
+            full_run = verifier.verify_pdf_extraction(
+                source_pdf="CBSE_Verify_Audit_2025.pdf",
+                exam_name="12th CBSE",
+                subject="Physics",
+                max_retries=2,
+                reprocess_region_fn=_targeted_reprocess,
+            )
+
+            self.assertEqual(full_run["statusCounts"][pdf_verifier.VERIFY_STATUS_VERIFIED], 1)
+            self.assertEqual(full_run["statusCounts"][pdf_verifier.VERIFY_STATUS_UNCERTAIN], 1)
+            self.assertGreaterEqual(full_run["statusCounts"][pdf_verifier.VERIFY_STATUS_FAILED], 2)
+            self.assertGreaterEqual(full_run["correctionsApplied"], 1)
+            self.assertGreaterEqual(full_run["correctionsRejected"], 1)
+            self.assertFalse(full_run["allQuestionsVerified"])
+
+            # Verify persisted SQLite state + correction history on Q1 and Q3
+            stored = bank.list_questions(exam_name="12th CBSE", subject="Physics", limit=20)
+            q1_s = next(x for x in stored if x["originalQNo"] == "Q1")
+            q3_s = next(x for x in stored if x["originalQNo"] == "Q3")
+            q6_s = next(x for x in stored if x["originalQNo"] == "Q6")
+
+            self.assertEqual(q1_s["autoVerifyStatus"], "Verified")
+            self.assertEqual(q1_s["verificationStatus"], "verified")
+            self.assertEqual(len(q1_s["options"]), 4)
+            self.assertIn("200", q1_s["questionText"])
+            self.assertEqual(q1_s["verifyAttempts"], 2)
+            self.assertEqual(q1_s["correctionHistory"][0]["actionTaken"], "rejected_unsupported_or_insufficient_correction")
+            self.assertEqual(q1_s["correctionHistory"][1]["actionTaken"], "applied_evidence_backed_correction")
+
+            self.assertEqual(q3_s["autoVerifyStatus"], "Failed verification")
+            self.assertEqual(q3_s["verificationStatus"], "flagged_uncertain")
+            self.assertTrue(q3_s["needsManualReview"])
+
+            self.assertEqual(q6_s["autoVerifyStatus"], "Uncertain")
+            self.assertEqual(q6_s["verificationStatus"], "flagged_uncertain")
+
+            # Verify POST /api/pyq/verify-pdf HTTP handler end-to-end
+            orig_bank = srv.PYQ_BANK
+            srv.PYQ_BANK = bank
+            try:
+                h = srv.ExampointHandler.__new__(srv.ExampointHandler)
+                h.path = "/api/pyq/verify-pdf"
+                req_b = json.dumps({
+                    "sourcePdf": "CBSE_Verify_Audit_2025.pdf",
+                    "examName": "12th CBSE",
+                    "subject": "Physics",
+                    "maxRetries": 1,
+                    "deterministicOnly": True,
+                }).encode("utf-8")
+                h.rfile = io.BytesIO(req_b)
+                h.wfile = io.BytesIO()
+                msg = Message()
+                msg["Content-Type"] = "application/json"
+                msg["Content-Length"] = str(len(req_b))
+                h.headers = msg
+                cap = {}
+                h._send_json = lambda sc, po: cap.update({"status": sc, "body": po})
+                h.do_POST()
+                self.assertEqual(cap["status"], 200)
+                self.assertEqual(cap["body"]["report"]["sourcePdf"], "CBSE_Verify_Audit_2025.pdf")
+                self.assertEqual(cap["body"]["report"]["statusCounts"]["Verified"], 1)
+            finally:
+                srv.PYQ_BANK = orig_bank
+
+    def test_25_continuous_side_by_side_review_ui_features(self) -> None:
+        html = (ROOT_DIR / "index.html").read_text(encoding="utf-8")
+        css = (ROOT_DIR / "styles.css").read_text(encoding="utf-8")
+        js = (ROOT_DIR / "app.js").read_text(encoding="utf-8")
+
+        for eid in (
+            'id="sbsZoomOutBtn"',
+            'id="sbsZoomInBtn"',
+            'id="sbsZoomResetBtn"',
+            'id="sbsSyncScrollToggle"',
+            'id="sbsNextErrorBtn"',
+            'id="sbsAutoVerifyPdfBtn"',
+            'id="diagramLightboxCaption"',
+            '<option value="all">',
+        ):
+            self.assertIn(eid, html)
+
+        for cls in (
+            ".sbs-page-sheet",
+            ".sbs-bbox-overlay",
+            ".sbs-right-page-anchor",
+            ".sbs-q-content-grid.has-side-diagram",
+            ".sbs-q-card.is-error",
+            ".sbs-q-card.is-active",
+        ):
+            self.assertIn(cls, css)
+
+        for fn in (
+            "function updateSbsZoom(",
+            "function highlightSbsPair(",
+            "function scrollSbsToPage(",
+            "async function jumpToNextSbsError(",
+            "function buildAutoVerifyBadgeHtml(",
+            "function buildCorrectionHistoryHtml(",
+        ):
+            self.assertIn(fn, js)
+
+    def test_26_source_traceability_and_document_authenticity(self) -> None:
+        import io
+        import json
+        import tempfile
+        from email.message import Message
+        from pypdf import PdfWriter
+        import pyq_engine
+        import server
+
+        html = (ROOT_DIR / "index.html").read_text(encoding="utf-8")
+        js = (ROOT_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="pyqOfficialUrlInput"', html)
+        self.assertIn("function buildDocAuthenticityBadgeHtml(", js)
+        self.assertIn("async function updateDocumentAuthenticity(", js)
+        self.assertIn("Original Raw Extraction", js)
+
+        buf = io.BytesIO()
+        w = PdfWriter()
+        w.add_blank_page(width=595, height=842)
+        w.write(buf)
+        pdf_bytes = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            bank = pyq_engine.PyqBank(Path(tmpd) / "trace_test.db")
+
+            # 1. Text/unarchived main-board upload -> "Unverified" (never claims Officially verified)
+            unarch = bank.commit_reviewed_questions(
+                questions=[
+                    {
+                        "originalQNo": "Q1",
+                        "questionText": "Verify whether R = {(a, b) : a <= b} on R is transitive.",
+                        "chapter": "Relations and Functions",
+                        "topic": "Equivalence Relations",
+                        "marks": 2,
+                        "examYear": 2022,
+                        "paperSetCode": "65/2/1",
+                        "pageNumber": 1,
+                    }
+                ],
+                filename="text_only_2022.txt",
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Mathematics",
+                exam_year=2022,
+                paper_set_code="65/2/1",
+                explicit_authenticity_status="Officially verified",  # must be refused without archive + proof
+            )
+            self.assertEqual(unarch["authenticityStatus"], pyq_engine.AUTH_UNVERIFIED)
+
+            # 2. Archived main-board PDF inside 15-yr window with no official URL -> "Source verified, official status unconfirmed"
+            crop_rel = bank.save_diagram_crop_asset(b"\x89PNG\r\n\x1a\nfake", "CBSE_Math_2024_65_1_2.pdf", 1, "Q3")
+            main_res = bank.commit_reviewed_questions(
+                questions=[
+                    {
+                        "originalQNo": "Q3",
+                        "questionText": "Find the area bounded by the curve y = x^2 and line y = 4.",
+                        "chapter": "Applications of Integrals",
+                        "topic": "Area Under Simple Curves",
+                        "marks": 5,
+                        "examYear": 2024,
+                        "paperSetCode": "65/1/2",
+                        "pageNumber": 1,
+                        "sourceBBox": [110, 60, 420, 940],
+                        "diagramBBox": [200, 120, 390, 540],
+                        "diagramAssetPath": crop_rel,
+                        "diagramDescription": "Parabola y = x^2 intersected by horizontal line y = 4",
+                        "hasDiagramOrTable": True,
+                    }
+                ],
+                filename="CBSE_Math_2024_65_1_2.pdf",
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Mathematics",
+                exam_year=2024,
+                paper_set_code="65/1/2",
+                raw_bytes=pdf_bytes,
+            )
+            self.assertEqual(main_res["authenticityStatus"], pyq_engine.AUTH_SOURCE_VERIFIED_UNCONFIRMED)
+            self.assertEqual(main_res["paperCode"], "65/1")
+            self.assertEqual(main_res["setNumber"], "2")
+
+            # Verify all 12+ traceability fields & immutable rawExtractedText vs corrected questionText
+            q_id = main_res["insertedIds"][0]
+            bank.update_question_review(
+                q_id,
+                verification_status="verified",
+                question_text="Find the area bounded by the parabola y = x^2 and the line y = 4.",
+            )
+            trace = bank.get_question_traceability(q_id)
+            self.assertIsNotNone(trace)
+            assert trace is not None
+            self.assertEqual(trace["sourcePdf"], "CBSE_Math_2024_65_1_2.pdf")
+            self.assertEqual(trace["examYear"], 2024)
+            self.assertEqual(trace["subject"], "Mathematics")
+            self.assertEqual(trace["paperCode"], "65/1")
+            self.assertEqual(trace["setNumber"], "2")
+            self.assertEqual(trace["pageNumber"], 1)
+            self.assertEqual(trace["originalQNo"], "Q3")
+            self.assertEqual(trace["marks"], 5.0)
+            self.assertEqual(trace["chapter"], "Applications of Integrals")
+            self.assertEqual(trace["topic"], "Area Under Simple Curves")
+            self.assertEqual(trace["sourceBBox"], [110, 60, 420, 940])
+            self.assertEqual(trace["diagramReference"]["diagramAssetPath"], crop_rel)
+            self.assertEqual(trace["verificationStatus"], "verified")
+            self.assertEqual(trace["docAuthenticityStatus"], pyq_engine.AUTH_SOURCE_VERIFIED_UNCONFIRMED)
+            self.assertTrue(trace["wasTextCorrected"])
+            self.assertEqual(trace["rawExtractedText"], "Find the area bounded by the curve y = x² and line y = 4.")
+            self.assertNotEqual(trace["rawExtractedText"], trace["questionText"])
+            self.assertTrue(trace["sourceDocument"]["archiveIntact"])
+
+            # 3. Attempting official verification with non-official URL MUST be denied; cbseacademic.nic.in MUST succeed
+            deny = bank.update_document_authenticity(
+                source_pdf="CBSE_Math_2024_65_1_2.pdf",
+                exam_name="12th CBSE",
+                subject="Mathematics",
+                official_source_url="https://random-coaching-blog.example/2024.pdf",
+                requested_status=pyq_engine.AUTH_OFFICIALLY_VERIFIED,
+            )
+            self.assertTrue(deny["deniedOfficialPromotion"])
+            self.assertEqual(deny["authenticityStatus"], pyq_engine.AUTH_SOURCE_VERIFIED_UNCONFIRMED)
+
+            allow = bank.update_document_authenticity(
+                source_pdf="CBSE_Math_2024_65_1_2.pdf",
+                exam_name="12th CBSE",
+                subject="Mathematics",
+                official_source_url="https://cbseacademic.nic.in/web_material/QP/2024/Math_65_1_2.pdf",
+                requested_status=pyq_engine.AUTH_OFFICIALLY_VERIFIED,
+            )
+            self.assertFalse(allow["deniedOfficialPromotion"])
+            self.assertEqual(allow["authenticityStatus"], pyq_engine.AUTH_OFFICIALLY_VERIFIED)
+
+            # 4. Excluded categories (Sample, Compartment, Supplementary, Coaching) & out-of-window papers excluded
+            for bad_name in (
+                "CBSE_SQP_2025.pdf",
+                "CBSE_Compartment_2023.pdf",
+                "CBSE_Supplementary_2023.pdf",
+                "Allen_Coaching_Model_2024.pdf",
+            ):
+                bad_res = bank.commit_reviewed_questions(
+                    questions=[{"originalQNo": "Q9", "questionText": f"Excluded check from {bad_name}", "chapter": "Matrices", "marks": 3, "examYear": 2024, "paperSetCode": "65/3/1"}],
+                    filename=bad_name,
+                    board="CBSE",
+                    exam_name="12th CBSE",
+                    subject="Mathematics",
+                    exam_year=2024,
+                    raw_bytes=pdf_bytes,
+                )
+                self.assertEqual(bad_res["authenticityStatus"], pyq_engine.AUTH_REJECTED)
+                self.assertTrue(bad_res["excludedFromMainFrequency"])
+
+            old_res = bank.commit_reviewed_questions(
+                questions=[{"originalQNo": "Q2", "questionText": "Evaluate integral x^3 dx.", "chapter": "Integrals", "marks": 2, "examYear": 2005, "paperSetCode": "65/1/1"}],
+                filename="CBSE_Math_2005_Main.pdf",
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Mathematics",
+                exam_year=2005,
+                paper_set_code="65/1/1",
+                raw_bytes=pdf_bytes,
+            )
+            self.assertEqual(old_res["authenticityStatus"], pyq_engine.AUTH_UNVERIFIED)
+
+            ev = bank.analyze_evidence(exam_name="12th CBSE", subject="Mathematics", window_years=15, end_year=2026)
+            self.assertEqual(ev["windowInfo"]["excludedNonBoardCount"], 4)
+            self.assertEqual(ev["windowInfo"]["outOfWindowCount"], 1)
+            self.assertIn("CBSE_SQP_2025.pdf", ev["windowInfo"]["excludedNonBoardDocuments"])
+            self.assertEqual(ev["authenticityBreakdown"][pyq_engine.AUTH_REJECTED], 4)
+            self.assertEqual(ev["authenticityBreakdown"][pyq_engine.AUTH_OFFICIALLY_VERIFIED], 1)
+
+            # 5. Server HTTP handler checks (/api/pyq/source-documents, /api/pyq/question-traceability, /api/pyq/document-authenticity)
+            prev_bank = server.PYQ_BANK
+            server.PYQ_BANK = bank
+            try:
+                h = server.ExampointHandler.__new__(server.ExampointHandler)
+                cap = {}
+                h._send_json = lambda sc, po: cap.update({"status": sc, "body": po})
+
+                h.path = "/api/pyq/source-documents?exam=12th%20CBSE&subject=Mathematics"
+                h.do_GET()
+                self.assertEqual(cap["status"], 200)
+                self.assertEqual(len(cap["body"]["sourceDocuments"]), 7)
+                self.assertEqual(cap["body"]["authenticityStatuses"], list(pyq_engine.VALID_DOC_AUTH_STATUSES))
+
+                h.path = f"/api/pyq/question-traceability?id={q_id}"
+                h.do_GET()
+                self.assertEqual(cap["status"], 200)
+                self.assertEqual(cap["body"]["traceability"]["paperCode"], "65/1")
+                self.assertEqual(cap["body"]["traceability"]["docAuthenticityStatus"], pyq_engine.AUTH_OFFICIALLY_VERIFIED)
+
+                h.path = "/api/pyq/document-authenticity"
+                body_b = json.dumps({"sourcePdf": "CBSE_Math_2024_65_1_2.pdf", "examName": "12th CBSE", "subject": "Mathematics", "requestedStatus": "Rejected"}).encode("utf-8")
+                h.rfile = io.BytesIO(body_b)
+                h.wfile = io.BytesIO()
+                msg = Message()
+                msg["Content-Type"] = "application/json"
+                msg["Content-Length"] = str(len(body_b))
+                h.headers = msg
+                h.do_POST()
+                self.assertEqual(cap["status"], 200)
+                self.assertEqual(cap["body"]["authenticityStatus"], pyq_engine.AUTH_REJECTED)
+                self.assertEqual(cap["body"]["evidence"]["verifiedQuestionCount"], 1)
+            finally:
+                server.PYQ_BANK = prev_bank
+
+    def test_27_three_category_repetition_embeddings_multiset_and_no_false_merges(self) -> None:
+        import tempfile
+        import pyq_engine
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            bank = pyq_engine.PyqBank(Path(tmpd) / "rep_engine_test.db")
+
+            # Case 1: Exact repetition across 2 sets in SAME year (2024 Sets 1 & 2) + 1 set in DIFFERENT year (2021)
+            bank.commit_reviewed_questions(
+                questions=[
+                    {
+                        "originalQNo": "Q12",
+                        "questionText": "State Gauss's law in electrostatics and use it to derive electric field due to an infinitely long straight uniformly charged wire.",
+                        "chapter": "Electric Charges and Fields",
+                        "topic": "Gauss Law",
+                        "marks": 3,
+                        "questionType": "Long Answer",
+                        "examYear": 2024,
+                        "paperSetCode": "55/1/1",
+                        "pageNumber": 3,
+                        "pageRef": "Page 3",
+                    },
+                    {
+                        "originalQNo": "Q14",
+                        "questionText": "State Gauss's law in electrostatics and use it to derive electric field due to an infinitely long straight uniformly charged wire.",
+                        "chapter": "Electric Charges and Fields",
+                        "topic": "Gauss Law",
+                        "marks": 3,
+                        "questionType": "Long Answer",
+                        "examYear": 2024,
+                        "paperSetCode": "55/1/2",
+                        "pageNumber": 4,
+                        "pageRef": "Page 4",
+                    },
+                ],
+                filename="CBSE_Physics_2024_AllSets.pdf",
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Physics",
+                exam_year=2024,
+                paper_set_code="55/1/1",
+            )
+            bank.commit_reviewed_questions(
+                questions=[
+                    {
+                        "originalQNo": "Q19",
+                        "questionText": "State Gauss's law in electrostatics and apply it to derive the electric field due to an infinitely long straight uniformly charged wire.",
+                        "chapter": "Electric Charges and Fields",
+                        "topic": "Gauss Law",
+                        "marks": 3,
+                        "questionType": "Long Answer",
+                        "examYear": 2021,
+                        "paperSetCode": "55/2/1",
+                        "pageNumber": 5,
+                        "pageRef": "Page 5",
+                    },
+                    # Case 2: Conceptual repetition (same Gauss flux concept, different cube geometry & scenario)
+                    {
+                        "originalQNo": "Q22",
+                        "questionText": "Apply Gauss theorem to calculate outward electric flux through a closed cube enclosing dipole charges.",
+                        "chapter": "Electric Charges and Fields",
+                        "topic": "Gauss Law",
+                        "marks": 3,
+                        "questionType": "Short Answer",
+                        "examYear": 2023,
+                        "paperSetCode": "55/3/3",
+                        "pageNumber": 6,
+                        "pageRef": "Page 6",
+                    },
+                ],
+                filename="CBSE_Physics_2021_2023.pdf",
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Physics",
+                exam_year=2021,
+                paper_set_code="55/2/1",
+            )
+
+            # Case 3: Anti-merge / conflict guards
+            # 3a: Series (4 uF, 6 uF) vs Parallel (3 uF, 9 uF) -> Conceptual ONLY, NEVER Exact
+            cap_res = bank.commit_reviewed_questions(
+                questions=[
+                    {
+                        "originalQNo": "Q7",
+                        "questionText": "Obtain the expression for equivalent capacitance of two capacitors of 4 uF and 6 uF connected in series.",
+                        "chapter": "Electrostatic Potential and Capacitance",
+                        "topic": "Capacitor Grouping",
+                        "marks": 2,
+                        "questionType": "Short Answer",
+                        "examYear": 2024,
+                        "paperSetCode": "55/1/3",
+                        "pageNumber": 2,
+                    },
+                    {
+                        "originalQNo": "Q8",
+                        "questionText": "Obtain the expression for equivalent capacitance of two capacitors of 3 uF and 9 uF connected in parallel.",
+                        "chapter": "Electrostatic Potential and Capacitance",
+                        "topic": "Capacitor Grouping",
+                        "marks": 2,
+                        "questionType": "Short Answer",
+                        "examYear": 2022,
+                        "paperSetCode": "55/4/1",
+                        "pageNumber": 3,
+                    },
+                    # 3b: Same chapter & topic ("Current Electricity"), completely unrelated concepts -> MUST NOT merge at all
+                    {
+                        "originalQNo": "Q10",
+                        "questionText": "Use Kirchhoff's rules to find current in each branch of an unbalanced Wheatstone bridge.",
+                        "chapter": "Current Electricity",
+                        "topic": "Current Electricity",
+                        "marks": 3,
+                        "questionType": "Long Answer",
+                        "examYear": 2023,
+                        "paperSetCode": "55/3/1",
+                        "pageNumber": 4,
+                    },
+                    {
+                        "originalQNo": "Q11",
+                        "questionText": "Define drift velocity of free electrons and derive the relation I = n e A v_d.",
+                        "chapter": "Current Electricity",
+                        "topic": "Current Electricity",
+                        "marks": 3,
+                        "questionType": "Long Answer",
+                        "examYear": 2022,
+                        "paperSetCode": "55/4/2",
+                        "pageNumber": 5,
+                    },
+                ],
+                filename="CBSE_Physics_ConceptGuards.pdf",
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Physics",
+                exam_year=2024,
+                paper_set_code="55/1/3",
+            )
+            self.assertEqual(cap_res["inserted"], 4)
+
+            all_qs = bank.list_questions(exam_name="12th CBSE", subject="Physics")
+            q_series = next(q for q in all_qs if "4 uF" in q["questionText"])
+            q_parallel = next(q for q in all_qs if "3 uF" in q["questionText"])
+            self.assertNotEqual(q_series["exactClusterId"], q_parallel["exactClusterId"])
+            self.assertEqual(q_series["conceptualClusterId"], q_parallel["conceptualClusterId"])
+
+            q_kirch = next(q for q in all_qs if "Kirchhoff" in q["questionText"])
+            q_drift = next(q for q in all_qs if "drift velocity" in q["questionText"])
+            self.assertNotEqual(q_kirch["exactClusterId"], q_drift["exactClusterId"])
+            self.assertNotEqual(q_kirch["conceptualClusterId"], q_drift["conceptualClusterId"])
+
+            # Verify algebraic inequality difference blocks Exact match (a <= b vs a <= b^2)
+            rel_guard = pyq_engine.classify_repetition(
+                "Check if relation R = {(a, b): a <= b^2} on R is reflexive, symmetric or transitive.",
+                "Relations and Functions",
+                "Equivalence Relations",
+                [{"id": 999, "questionText": "Check if relation R = {(a, b): a <= b} on R is reflexive, symmetric or transitive.", "chapter": "Relations and Functions", "topic": "Equivalence Relations", "clusterId": "ex_rel1", "exactClusterId": "ex_rel1", "conceptualClusterId": "con_rel1"}],
+                is_historical_extract=True,
+            )
+            self.assertNotEqual(rel_guard["classification"], "Exact repetition")
+
+            ev = bank.analyze_evidence(exam_name="12th CBSE", subject="Physics", window_years=15, end_year=2026)
+            self.assertFalse(ev["categoriesCombined"])
+            self.assertGreaterEqual(len(ev["exactDuplicateClusters"]), 1)
+            self.assertGreaterEqual(len(ev["conceptualClusters"]), 1)
+            self.assertGreaterEqual(len(ev["patternClusters"]), 1)
+
+            gauss_rec = next(r for r in ev["questionRepetitionIndex"] if "straight uniformly charged wire" in r["questionText"])
+            self.assertFalse(gauss_rec["categoriesCombined"])
+            self.assertEqual(gauss_rec["matchCategory"], "Exact repetition")
+
+            # Strict Exact category stats: 3 paper sets (2 in 2024 + 1 in 2021) across 2 distinct years
+            ex_cat = gauss_rec["exactRepetition"]
+            self.assertEqual(ex_cat["matchCategory"], "Exact repetition")
+            self.assertEqual(ex_cat["totalPaperSetAppearances"], 3)
+            self.assertEqual(ex_cat["totalDistinctYears"], 2)
+            self.assertEqual(ex_cat["examinationYears"], [2021, 2024])
+            self.assertEqual(ex_cat["sameYearMultiSetYears"], [2024])
+            self.assertEqual(ex_cat["extraSetsWithinSameYear"], 1)
+            self.assertTrue(ex_cat["appearsAcrossDifferentYears"])
+            self.assertGreater(ex_cat["matchingConfidence"], 0.85)
+            self.assertIn("summary", ex_cat["supportingEvidence"])
+            self.assertEqual(len(ex_cat["originalQuestionNumbers"]), 3)
+            self.assertEqual(len(ex_cat["paperCodes"]), 3)
+            self.assertEqual(len(ex_cat["setNumbers"]), 3)
+            self.assertEqual(len(ex_cat["sourcePdfs"]), 3)
+            self.assertEqual(len(ex_cat["pageRefs"]), 3)
+
+            # Strict Conceptual category stats: 1 conceptual variant (2023 cube dipole flux), NEVER combined into Exact
+            con_cat = gauss_rec["conceptualRepetition"]
+            self.assertEqual(con_cat["matchCategory"], "Conceptual repetition")
+            self.assertEqual(con_cat["totalPaperSetAppearances"], 1)
+            self.assertEqual(con_cat["totalDistinctYears"], 1)
+            self.assertEqual(con_cat["examinationYears"], [2023])
+            self.assertGreater(con_cat["matchingConfidence"], 0.40)
+
+            # Strict Pattern category stats: separated Derivation / Long Answer peers excluding Gauss exact/conceptual records
+            pat_cat = gauss_rec["patternRepetition"]
+            self.assertEqual(pat_cat["matchCategory"], "Pattern repetition")
+            self.assertGreaterEqual(pat_cat["totalPaperSetAppearances"], 1)
+
+            # UI check: verify 3-category non-combined rendering helpers present in app.js & gemini_client.js
+            app_js = (ROOT_DIR / "app.js").read_text(encoding="utf-8")
+            cli_js = (ROOT_DIR / "gemini_client.js").read_text(encoding="utf-8")
+            self.assertIn("3-Category Question Repetition Analysis", app_js)
+            self.assertIn("sameYearMultiSetYears", app_js)
+            self.assertIn("supportingEvidence", app_js)
+            self.assertIn("patternClusters", cli_js)
+
+    def test_28_five_mode_quality_control_sympy_physics_ar_provenance_and_docx(self) -> None:
+        import io
+        import tempfile
+        import zipfile
+        import docx_exporter
+        import exam_configs
+        import pyq_engine
+        import verifiers
+
+        # 1. All 5 requested modes + preserved modes present in index.html & server.py
+        html = (ROOT_DIR / "index.html").read_text(encoding="utf-8")
+        srv_txt = (ROOT_DIR / "server.py").read_text(encoding="utf-8")
+        for mode_lbl in (
+            "HIGH MOCK",
+            "MOST REPEATED QUESTIONS",
+            "COMPETENCY-BASED",
+            "CONCEPTUAL UNDERSTANDING",
+            "PREDICTED PRACTICE",
+            "NUMERICAL AND MULTI-STEP",
+            "RANK BOOSTER CHALLENGE",
+        ):
+            self.assertIn(mode_lbl, html)
+            self.assertIn(mode_lbl, srv_txt)
+
+        # 2. Physics QC: dimensional SI mismatch + scaled-SI multiple-correct MCQ options caught independently
+        bad_cap_q = {
+            "number": 5,
+            "type": "MCQ",
+            "marks": 1,
+            "chapter": "Electrostatic Potential and Capacitance",
+            "questionText": "Find the equivalent capacitance of two capacitors connected in parallel.",
+            "options": ["5 Ω", "10 Ω", "2 Ω", "4 Ω"],
+            "correctAnswer": "5 Ω",
+            "stepByStepSolution": "C_eq = 2 + 3 = 5 Ω",
+        }
+        v_cap = verifiers.verify_physics_question_independently(bad_cap_q)
+        self.assertEqual(v_cap["status"], "failed")
+        self.assertTrue(any("dimensional/si unit mismatch" in e.lower() for e in v_cap["errors"]))
+
+        bad_scaled_mcq = {
+            "number": 6,
+            "type": "MCQ",
+            "marks": 1,
+            "chapter": "Current Electricity",
+            "questionText": "Find the current for V = 5 V across R = 10 Ω.",
+            "options": ["0.5 A", "500 mA", "2 A", "4 A"],
+            "correctAnswer": "0.5 A",
+            "stepByStepSolution": "I = 5 / 10 = 0.5 A",
+        }
+        v_sc = verifiers.verify_physics_question_independently(bad_scaled_mcq)
+        self.assertEqual(v_sc["status"], "failed")
+        self.assertTrue(any("si scaling" in e.lower() for e in v_sc["errors"]))
+
+        # 3. Math SymPy LPP corner check + Assertion-Reason solution/option contradiction + Diagram error
+        bad_ar_lpp_paper = {
+            "exam": "12th CBSE",
+            "subject": "Mathematics",
+            "paperMode": "PREDICTED PRACTICE",
+            "focusTitle": "PREDICTED PRACTICE",
+            "paperTitle": "Predicted Practice Paper — Guaranteed to come 100% sure",
+            "sections": [
+                {
+                    "sectionName": "Section A",
+                    "questions": [
+                        {
+                            "number": 1,
+                            "type": "Assertion-Reason",
+                            "marks": 1,
+                            "chapter": "Matrices",
+                            "questionText": "Assertion (A): Every scalar matrix is diagonal.\nReason (R): Determinant of every diagonal matrix is zero.",
+                            "options": list(exam_configs.STANDARD_AR_OPTIONS),
+                            "correctAnswer": exam_configs.STANDARD_AR_OPTIONS[0],  # Both true! Contradicts solution below
+                            "stepByStepSolution": "Assertion (A) is true, but Reason (R) is false because identity matrix is diagonal with determinant 1.",
+                        },
+                        {
+                            "number": 2,
+                            "type": "Short Answer",
+                            "marks": 2,
+                            "chapter": "Linear Programming",
+                            "questionText": "Maximize Z = 3x + 4y subject to constraints.",
+                            "options": [],
+                            "correctAnswer": "25",
+                            "stepByStepSolution": "At corner (3, 4), Z = 20",  # Wrong! 3*3 + 4*4 = 25 != 20
+                            "svgDiagram": "<svg viewBox='0 0 0 0'></svg>",
+                        },
+                        {
+                            "number": 3,
+                            "type": "Short Answer",
+                            "marks": 2,
+                            "chapter": "Relations and Functions",
+                            "questionText": "Check if R = {(a, b): a <= b^3} on R is transitive.",
+                            "options": [],
+                            "correctAnswer": "Not transitive",
+                            "stepByStepSolution": "Counterexample with fractions shows it fails transitivity.",
+                            "orQuestion": {
+                                "questionText": "Check if R = {(a, b): a <= b^3} on R is transitive.",  # duplicate inside OR!
+                                "correctAnswer": "Not transitive",
+                                "stepByStepSolution": "Same question duplicated.",
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        qa_bad = verifiers.audit_and_score_paper_quality(bad_ar_lpp_paper, is_board_standard=False)
+        self.assertFalse(qa_bad["ready"])
+        errs_l = " | ".join(qa_bad["criticalErrors"]).lower()
+        self.assertIn("contradicts solution", errs_l)
+        self.assertIn("lpp objective", errs_l)
+        self.assertIn("viewbox", errs_l)
+        self.assertIn("guaranteed", errs_l)
+        self.assertIn("q3 (or)", errs_l)
+        self.assertTrue(bad_ar_lpp_paper.get("predictionDisclaimer"))
+
+        # 4. Provenance labeling ("Original PYQ", "Adapted PYQ", "AI-generated practice question") + DOCX output
+        with tempfile.TemporaryDirectory() as tmpd:
+            bank = pyq_engine.PyqBank(Path(tmpd) / "qc_prov.db")
+            bank.commit_reviewed_questions(
+                questions=[
+                    {
+                        "originalQNo": "Q12",
+                        "questionText": "State Gauss's law in electrostatics and use it to derive electric field due to an infinitely long straight uniformly charged wire.",
+                        "chapter": "Electric Charges and Fields",
+                        "topic": "Gauss Law",
+                        "marks": 3,
+                        "examYear": 2024,
+                        "paperSetCode": "55/1/1",
+                        "pageNumber": 4,
+                        "pageRef": "Page 4",
+                    },
+                    {
+                        "originalQNo": "Q18",
+                        "questionText": "Obtain the expression for equivalent capacitance of two capacitors of 4 uF and 6 uF connected in series.",
+                        "chapter": "Electrostatic Potential and Capacitance",
+                        "topic": "Capacitor Grouping",
+                        "marks": 2,
+                        "examYear": 2022,
+                        "paperSetCode": "55/2/1",
+                        "pageNumber": 5,
+                        "pageRef": "Page 5",
+                    },
+                ],
+                filename="CBSE_Phys_2022_2024.pdf",
+                board="CBSE",
+                exam_name="12th CBSE",
+                subject="Physics",
+                exam_year=2024,
+                paper_set_code="55/1/1",
+            )
+
+            paper_modes_check = {
+                "exam": "12th CBSE",
+                "subject": "Physics",
+                "paperMode": "PREDICTED PRACTICE",
+                "focusTitle": "PREDICTED PRACTICE",
+                "paperTitle": "Predicted Practice Paper — Trend Grounded",
+                "sections": [
+                    {
+                        "sectionName": "Section B",
+                        "questions": [
+                            {
+                                "number": 1,
+                                "type": "Long Answer",
+                                "marks": 3,
+                                "chapter": "Electric Charges and Fields",
+                                "topic": "Gauss Law",
+                                "questionText": "State Gauss's law in electrostatics and use it to derive electric field due to an infinitely long straight uniformly charged wire.",
+                                "options": [],
+                                "correctAnswer": "E = λ / (2πε₀r)",
+                                "stepByStepSolution": "By Gauss's law Φ = q/ε₀\nFor cylindrical surface E(2πrl) = λl/ε₀ ⇒ E = λ/(2πε₀r)",
+                            },
+                            {
+                                "number": 2,
+                                "type": "Short Answer",
+                                "marks": 2,
+                                "chapter": "Electrostatic Potential and Capacitance",
+                                "topic": "Capacitor Grouping",
+                                "questionText": "Find the equivalent capacitance of two capacitors of 3 uF and 6 uF connected in parallel.",
+                                "options": [],
+                                "correctAnswer": "9 uF",
+                                "stepByStepSolution": "C_eq = 3 + 6 = 9\nFinal answer = 9 uF",
+                            },
+                            {
+                                "number": 3,
+                                "type": "Short Answer",
+                                "marks": 2,
+                                "chapter": "Magnetism and Matter",
+                                "topic": "Diamagnetism",
+                                "questionText": "Distinguish between diamagnetic and paramagnetic materials based on magnetic susceptibility.",
+                                "options": [],
+                                "correctAnswer": "Diamagnetic χ < 0; Paramagnetic χ > 0",
+                                "stepByStepSolution": "Diamagnetic substances have small negative χ; paramagnetic substances have small positive χ.",
+                            },
+                        ],
+                    }
+                ],
+            }
+            qa_prov = verifiers.audit_and_score_paper_quality(
+                paper_modes_check,
+                is_board_standard=False,
+                question_count_override=3,
+                pyq_bank=bank,
+            )
+            self.assertTrue(qa_prov["ready"], f"Unexpected critical errors: {qa_prov['criticalErrors']}")
+            qs_out = paper_modes_check["sections"][0]["questions"]
+            self.assertEqual(qs_out[0]["originLabel"], "Original PYQ")
+            self.assertIn("2024", qs_out[0]["sourceReferenceText"])
+            self.assertEqual(qs_out[1]["originLabel"], "Adapted PYQ")
+            self.assertIn("2022", qs_out[1]["sourceReferenceText"])
+            self.assertEqual(qs_out[2]["originLabel"], "AI-generated practice question")
+            self.assertEqual(qa_prov["verificationStats"]["originalPyqCount"], 1)
+            self.assertEqual(qa_prov["verificationStats"]["adaptedPyqCount"], 1)
+            self.assertEqual(qa_prov["verificationStats"]["aiPracticeCount"], 1)
+
+            docx_bytes = docx_exporter.build_papers_docx_bytes([paper_modes_check], include_solutions=True)
+            with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
+                xml = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn("PREDICTED PRACTICE DISCLOSURE", xml)
+            self.assertIn("Original PYQ", xml)
+            self.assertIn("Adapted PYQ", xml)
+            self.assertIn("AI-generated practice question", xml)
+
+    def test_29_zip_archive_analysis_250mb_evidence_and_safety(self):
+        import base64
+        import json
+        import urllib.parse
+        from email.message import Message
+        import server as srv
+
+        html = (ROOT_DIR / "index.html").read_text(encoding="utf-8")
+        self.assertIn('.zip', html)
+        self.assertIn("250 MB", html)
+        self.assertIn('id="pyqMostRepeatedSummary"', html)
+        app_js = (ROOT_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertIn("isZipFile", app_js)
+        self.assertIn("Analyzing ZIP", app_js)
+        self.assertEqual(pyq_engine.MAX_ARCHIVE_UPLOAD_BYTES, 250 * 1024 * 1024)
+
+        shared_q1 = "1. State and prove Gauss's law in electrostatics and derive electric field for a uniformly charged spherical shell."
+        shared_q2 = "2. Evaluate the integral of x^2 * exp(x) dx."
+        shared_q3 = "3. Solve the linear programming problem maximize Z = 3x + 4y."
+        paper_text = f"{shared_q1}\n{shared_q2}\n{shared_q3}"
+
+        docx_buf = io.BytesIO()
+        with zipfile.ZipFile(docx_buf, "w") as dzf:
+            dzf.writestr(
+                "word/document.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                f'<w:p><w:r><w:t>{shared_q1}</w:t></w:r></w:p>'
+                f'<w:p><w:r><w:t>{shared_q2}</w:t></w:r></w:p>'
+                '</w:body></w:document>',
+            )
+
+        inner_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(inner_zip_buf, "w", zipfile.ZIP_DEFLATED) as izf:
+            izf.writestr("nested/2024/nested_math_2024.txt", paper_text)
+
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+        )
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("papers/2022/math_2022.txt", paper_text)
+            zf.writestr("papers/2023/math_2023.txt", paper_text)
+            zf.writestr("papers/2021/math_2021_copy.docx", docx_buf.getvalue())
+            zf.writestr("papers/2024/scan_2024.png", tiny_png)
+            zf.writestr("papers/nested_archive.zip", inner_zip_buf.getvalue())
+            zf.writestr("../evil_traversal.txt", paper_text)
+            zf.writestr("papers/tool.exe", b"MZ-not-a-document")
+            zf.writestr("__MACOSX/._junk.txt", b"junk")
+        zip_bytes = zip_buf.getvalue()
+
+        # Safe unpacker must accept every supported document and reject unsafe/unsupported entries
+        expanded = pyq_engine.expand_zip_archive(zip_bytes, archive_name="all_papers.zip")
+        doc_paths = sorted(d["filename"] for d in expanded["documents"])
+        self.assertIn("papers/2022/math_2022.txt", doc_paths)
+        self.assertIn("papers/2023/math_2023.txt", doc_paths)
+        self.assertIn("papers/2021/math_2021_copy.docx", doc_paths)
+        self.assertIn("papers/2024/scan_2024.png", doc_paths)
+        self.assertIn("papers/nested_archive.zip/nested/2024/nested_math_2024.txt", doc_paths)
+        self.assertTrue(any(s["path"] == "../evil_traversal.txt" for s in expanded["skipped"]))
+        self.assertTrue(any(s["path"] == "papers/tool.exe" for s in expanded["skipped"]))
+        self.assertTrue(any("__MACOSX" in s["path"] for s in expanded["skipped"]))
+
+        def _invoke_post(req_path: str, body_bytes: bytes, hdrs: dict[str, str]) -> dict:
+            h = srv.ExampointHandler.__new__(srv.ExampointHandler)
+            h.path = req_path
+            h.rfile = io.BytesIO(body_bytes)
+            h.wfile = io.BytesIO()
+            msg = Message()
+            for k, v in hdrs.items():
+                msg[k] = v
+            msg["Content-Length"] = str(len(body_bytes))
+            h.headers = msg
+            captured = {}
+
+            def _cap_json(status_code: int, payload_obj: dict) -> None:
+                captured["status"] = status_code
+                captured["body"] = payload_obj
+
+            h._send_json = _cap_json
+            h.do_POST()
+            return captured
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_bank = pyq_engine.PyqBank(Path(tmpdir) / "zip_upload_test.db")
+            orig_bank = srv.PYQ_BANK
+            srv.PYQ_BANK = temp_bank
+            try:
+                meta = urllib.parse.quote(json.dumps({
+                    "filename": "all_papers.zip",
+                    "board": "CBSE",
+                    "examName": "12th CBSE",
+                    "subject": "Mathematics",
+                    "paperCategory": "main_board",
+                    "batchSize": 4,
+                    "resume": True,
+                    "skipDuplicates": False,
+                }))
+                start_cap = _invoke_post(
+                    "/api/pyq/job/start",
+                    zip_bytes,
+                    {"Content-Type": "application/zip", "X-Exampoint-Meta": meta},
+                )
+                self.assertEqual(start_cap.get("status"), 200, start_cap)
+                archive_res = start_cap["body"]
+                self.assertTrue(archive_res["archive"])
+                docs = archive_res["documents"]
+                self.assertEqual(len(docs), 5)
+                self.assertTrue(any(d["entryPath"] == "papers/2024/scan_2024.png" for d in docs))
+
+                total_q = 0
+                for doc in docs:
+                    child_start = doc["start"]
+                    job_id = child_start["job"]["jobId"]
+                    # Every supported document in the archive must have its own extraction job
+                    self.assertGreaterEqual(child_start["coverage"]["totalPages"], 1)
+                    for b_idx, batch_pages in enumerate(child_start["batches"]):
+                        pp_cap = _invoke_post(
+                            "/api/pyq/job/process-batch",
+                            json.dumps({
+                                "jobId": job_id,
+                                "pageNumbers": batch_pages,
+                                "batchId": f"zipb_{doc['kind']}_{b_idx}",
+                                "deterministicOnly": True,
+                            }).encode("utf-8"),
+                            {"Content-Type": "application/json"},
+                        )
+                        self.assertEqual(pp_cap.get("status"), 200, pp_cap)
+                    status_obj = temp_bank.get_extraction_job_status(job_id)
+                    self.assertTrue(status_obj["coverage"]["allPagesClean"], doc["filename"])
+                    total_q += int(status_obj["coverage"]["questionsExtracted"] or 0)
+
+                self.assertGreaterEqual(total_q, 11)
+                qs = temp_bank.list_questions(exam_name="12th CBSE", subject="Mathematics", limit=200)
+                src_docs = {q["sourcePdf"] for q in qs}
+                self.assertTrue(any("all_papers.zip/papers/2022/math_2022.txt" in s for s in src_docs))
+                self.assertTrue(any("all_papers.zip/papers/2021/math_2021_copy.docx" in s for s in src_docs))
+                self.assertTrue(any("all_papers.zip/papers/nested_archive.zip/nested/2024/nested_math_2024.txt" in s for s in src_docs))
+
+                ev = temp_bank.analyze_evidence(exam_name="12th CBSE", subject="Mathematics", window_years=15, end_year=2026)
+                self.assertTrue(ev["sufficientData"], ev.get("status"))
+                self.assertGreaterEqual(ev["verifiedPaperCount"], 2)
+                self.assertGreaterEqual(len(ev["exactDuplicateClusters"]), 1)
+                self.assertTrue(ev.get("mostRepeatedQuestions"))
+                top_rep = next(r for r in ev["mostRepeatedQuestions"] if "Gauss" in str(r.get("questionText") or ""))
+                self.assertGreaterEqual(top_rep["exactRepetitionCount"], 2)
+                refs = top_rep.get("sourceReferences") or []
+                self.assertGreaterEqual(len(refs), 2)
+                self.assertTrue(any("all_papers.zip/" in str(r.get("sourcePdf") or "") for r in refs))
+                self.assertTrue(any(r.get("supportingEvidence") for r in refs))
+                self.assertTrue(top_rep.get("supportingEvidence"))
+
+                # 250 MB upload limit enforced before reading oversized binary body
+                h = srv.ExampointHandler.__new__(srv.ExampointHandler)
+                h.path = "/api/pyq/job/start"
+                h.rfile = io.BytesIO(b"")
+                h.wfile = io.BytesIO()
+                msg = Message()
+                msg["Content-Type"] = "application/zip"
+                msg["Content-Length"] = str(250_000_001)
+                h.headers = msg
+                cap_big = {}
+                h._send_json = lambda code, obj: cap_big.update({"status": code, "body": obj})
+                h.do_POST()
+                self.assertEqual(cap_big.get("status"), 400)
+                self.assertIn("size limit", str(cap_big.get("body", {}).get("error", "")).lower())
+
+                # Invalid/corrupt ZIP payload receives a clean 400 instead of a server error
+                bad_cap = _invoke_post(
+                    "/api/pyq/job/start",
+                    b"this is definitely not a zip archive",
+                    {"Content-Type": "application/zip", "X-Exampoint-Meta": meta},
+                )
+                self.assertEqual(bad_cap.get("status"), 400)
+                self.assertIn("not a valid zip", str(bad_cap.get("body", {}).get("error", "")).lower())
+
+                # Archive containing only unsupported files is safely skipped, not crashed
+                only_junk_buf = io.BytesIO()
+                with zipfile.ZipFile(only_junk_buf, "w", zipfile.ZIP_DEFLATED) as jzf:
+                    jzf.writestr("notes/tool.exe", b"MZ-junk")
+                    jzf.writestr("notes/readme.xyz", b"unknown")
+                junk_expanded = pyq_engine.expand_zip_archive(only_junk_buf.getvalue(), archive_name="junk.zip")
+                self.assertEqual(junk_expanded["documents"], [])
+                self.assertEqual(len(junk_expanded["skipped"]), 2)
+            finally:
+                srv.PYQ_BANK = orig_bank
+
+    def test_30_zip_post_extraction_double_check_auto_fix_and_manual_edit(self):
+        import base64
+        import json
+        from email.message import Message
+        import server as srv
+
+        html = (ROOT_DIR / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT_DIR / "app.js").read_text(encoding="utf-8")
+        browser_js = (ROOT_DIR / "gemini_client.js").read_text(encoding="utf-8")
+        for marker in ('id="pyqPostCheckCard"', 'id="pyqPostCheckFlaggedList"', 'id="pyqEditModal"', 'id="pyqEditSaveVerifyBtn"'):
+            self.assertIn(marker, html)
+        for marker in ("runArchivePostVerification", "openPyqEditModal", "savePyqEdit", "pyq-edit-btn", "pyq-post-edit-btn"):
+            self.assertIn(marker, app_js)
+        self.assertIn("function updatePyqRecordBrowser(qid, nextStatus, patch", browser_js)
+
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+        )
+
+        def _invoke_post(req_path: str, payload_obj: dict) -> dict:
+            h = srv.ExampointHandler.__new__(srv.ExampointHandler)
+            h.path = req_path
+            body_bytes = json.dumps(payload_obj).encode("utf-8")
+            h.rfile = io.BytesIO(body_bytes)
+            h.wfile = io.BytesIO()
+            msg = Message()
+            msg["Content-Type"] = "application/json"
+            msg["Content-Length"] = str(len(body_bytes))
+            h.headers = msg
+            captured = {}
+            h._send_json = lambda code, obj: captured.update({"status": code, "body": obj})
+            h.do_POST()
+            return captured
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_bank = pyq_engine.PyqBank(Path(tmpdir) / "postcheck_test.db")
+            orig_bank = srv.PYQ_BANK
+            srv.PYQ_BANK = temp_bank
+            try:
+                text_src = "archive.zip/papers/2024/math.txt"
+                temp_bank.commit_reviewed_questions(
+                    questions=[
+                        {
+                            "originalQNo": "Q1",
+                            "questionText": "Find the value of 1/2 + 1/4 with a clear explanation.",
+                            "chapter": "Algebra",
+                            "topic": "Fractions",
+                            "marks": 2,
+                            "examYear": 2024,
+                            "pageNumber": 1,
+                            "sourceBBox": [0, 0, 100, 100],
+                        },
+                        {
+                            "originalQNo": "Q2",
+                            "questionText": "Which of the following is the derivative of x^2?",
+                            "options": ["(A) 2x", "(B) x"],
+                            "questionType": "MCQ",
+                            "chapter": "Calculus",
+                            "topic": "Derivatives",
+                            "marks": 1,
+                            "examYear": 2024,
+                            "pageNumber": 1,
+                            "sourceBBox": [0, 100, 100, 200],
+                        },
+                    ],
+                    filename=text_src,
+                    board="CBSE",
+                    exam_name="12th CBSE",
+                    subject="Mathematics",
+                    exam_year=2024,
+                    raw_bytes=b"Find the value of 1/2 + 1/4.\nWhich of the following is the derivative of x^2?\n",
+                    total_pages=1,
+                )
+                img_src = "archive.zip/papers/2023/scan.png"
+                temp_bank.commit_reviewed_questions(
+                    questions=[
+                        {
+                            "originalQNo": "Q1",
+                            "questionText": "What is the value of 2 + 2? Explain your answer briefly.",
+                            "chapter": "Arithmetic",
+                            "topic": "Basic Operations",
+                            "marks": 1,
+                            "examYear": 2023,
+                            "pageNumber": 1,
+                            "sourceBBox": [0, 0, 100, 100],
+                        }
+                    ],
+                    filename=img_src,
+                    board="CBSE",
+                    exam_name="12th CBSE",
+                    subject="Mathematics",
+                    exam_year=2023,
+                    raw_bytes=tiny_png,
+                    total_pages=1,
+                )
+
+                qs = temp_bank.list_questions(exam_name="12th CBSE", subject="Mathematics", limit=100)
+                q1 = next(q for q in qs if q["originalQNo"] == "Q1" and q["sourcePdf"] == text_src)
+                q2 = next(q for q in qs if q["originalQNo"] == "Q2" and q["sourcePdf"] == text_src)
+                img_q = next(q for q in qs if q["sourcePdf"] == img_src)
+
+                # Introduce a deterministic repairable issue + mark incomplete MCQ for manual edit
+                temp_bank.update_question_review(
+                    q1["id"],
+                    question_text=r"Find the value of \frac{1}{2} + \frac{1}{4} with a clear explanation.",
+                    verification_status="pending_review",
+                )
+                temp_bank.update_question_review(
+                    q2["id"],
+                    verification_status="flagged_uncertain",
+                    review_reason="MCQ options incomplete.",
+                )
+
+                verify_cap = _invoke_post(
+                    "/api/pyq/archive/verify",
+                    {
+                        "sources": [text_src, img_src],
+                        "examName": "12th CBSE",
+                        "subject": "Mathematics",
+                        "deterministicOnly": True,
+                        "maxRetries": 0,
+                    },
+                )
+                self.assertEqual(verify_cap.get("status"), 200, verify_cap)
+                body = verify_cap["body"]
+                self.assertTrue(body["archive"])
+                self.assertTrue(body["deterministicOnly"])
+                self.assertEqual(body["checkedCount"], 3)
+                self.assertGreaterEqual(body["correctedCount"], 1)
+                self.assertEqual(body["verifiedCount"], 1)
+                self.assertEqual(body["flaggedCount"], 2)
+                flagged_ids = {int(item["id"]) for item in body["remainingFlagged"]}
+                self.assertIn(int(q2["id"]), flagged_ids)
+                self.assertIn(int(img_q["id"]), flagged_ids)
+                q2_flag = next(item for item in body["remainingFlagged"] if int(item["id"]) == int(q2["id"]))
+                self.assertTrue(any("MCQ options" in str(msg) for msg in q2_flag["issues"]))
+                img_flag = next(item for item in body["remainingFlagged"] if int(item["id"]) == int(img_q["id"]))
+                self.assertTrue(any("Scanned page" in str(msg) for msg in img_flag["issues"]))
+
+                q1_after = next(q for q in temp_bank.list_questions(exam_name="12th CBSE", subject="Mathematics", limit=100) if int(q["id"]) == int(q1["id"]))
+                self.assertEqual(q1_after["verificationStatus"], "verified")
+                self.assertIn("1/2", q1_after["questionText"])
+                self.assertNotIn("\\frac", q1_after["questionText"])
+
+                # Manual edit access: complete the MCQ and mark verified
+                edit_cap = _invoke_post(
+                    "/api/pyq/verify-record",
+                    {
+                        "questionId": q2["id"],
+                        "verificationStatus": "verified",
+                        "questionText": "Which of the following is the derivative of x^2 with respect to x?",
+                        "options": ["(A) 2x", "(B) x", "(C) x^3", "(D) 2"],
+                        "verifiedAnswer": "2x",
+                        "chapter": "Calculus",
+                        "topic": "Derivatives",
+                        "marks": 1,
+                        "examYear": 2024,
+                        "originalQNo": "Q2",
+                        "reviewReason": "",
+                    },
+                )
+                self.assertEqual(edit_cap.get("status"), 200, edit_cap)
+                edited = edit_cap["body"]["question"]
+                self.assertEqual(edited["verificationStatus"], "verified")
+                self.assertEqual(len(edited["options"]), 4)
+                self.assertEqual(edited["verifiedAnswer"], "2x")
+                self.assertEqual(edited["autoVerifyStatus"], "Verified")
+                self.assertEqual(edited["reviewReason"], "")
+
+                # Manual approval still refuses unresolved Devanagari text
+                hindi_cap = _invoke_post(
+                    "/api/pyq/verify-record",
+                    {
+                        "questionId": img_q["id"],
+                        "verificationStatus": "verified",
+                        "questionText": "What is the value of 2 + 2? कृपया समझाइए।",
+                    },
+                )
+                self.assertEqual(hindi_cap.get("status"), 200, hindi_cap)
+                self.assertEqual(hindi_cap["body"]["question"]["verificationStatus"], "flagged_uncertain")
+                self.assertIn("Devanagari", hindi_cap["body"]["question"]["reviewReason"])
             finally:
                 srv.PYQ_BANK = orig_bank
 

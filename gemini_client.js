@@ -1,22 +1,23 @@
 /**
- * Pure-browser Gemini REST API + Board DOCX exporter for static hosting (GitHub Pages).
+ * Pure-browser Nematron REST API + Board DOCX exporter for static hosting (GitHub Pages).
  * Automatically used when the optional Python backend (/api/*) is not running.
  */
 (() => {
   "use strict";
 
   const DEFAULT_MODEL = "smart-hybrid";
-  const CORE_FLASH_MODEL = "gemini-3-flash-preview";
-  const AUDIT_REASONING_MODEL = "gemini-3-flash-preview";
-  const FAST_LITE_MODEL = "gemini-3.1-flash-lite";
-  const FALLBACK_MODEL = "gemini-flash-lite-latest";
+  const CORE_FLASH_MODEL = "nemotron-3-flash-preview";
+  const AUDIT_REASONING_MODEL = "nemotron-3-flash-preview";
+  const FAST_LITE_MODEL = "nemotron-3.1-flash-lite";
+  const FALLBACK_MODEL = "nemotron-flash-lite-latest"
 
   function resolveStageModelBrowser(selectedModel, stage = "draft") {
     const cleaned = validateModelName(selectedModel || DEFAULT_MODEL);
-    if (cleaned === "gemini-3.5-flash" || cleaned === "gemini-2.5-flash") return CORE_FLASH_MODEL;
-    if (cleaned === "gemini-3.5-flash-lite" || cleaned === "gemini-2.5-flash-lite") return FAST_LITE_MODEL;
+    if (cleaned === "nemotron-3.5-flash" || cleaned === "nemotron-2.5-flash") return CORE_FLASH_MODEL;
+    if (cleaned === "nemotron-3.5-flash-lite" || cleaned === "nemotron-2.5-flash-lite") return FAST_LITE_MODEL;
     if (cleaned !== "smart-hybrid") return cleaned;
     const st = String(stage || "draft").toLowerCase();
+    if (["ocr-vision", "ocr-complex"].includes(st)) return CORE_FLASH_MODEL;
     if (["ocr", "extract", "syllabus"].includes(st)) return FAST_LITE_MODEL;
     if (["audit", "critic", "repair", "rank-booster", "jee-advanced"].includes(st)) return AUDIT_REASONING_MODEL;
     return CORE_FLASH_MODEL;
@@ -53,7 +54,7 @@
   function validateModelName(model) {
     const cleaned = String(model || DEFAULT_MODEL).trim();
     if (!/^[a-zA-Z0-9._-]+$/.test(cleaned)) {
-      throw new Error("Invalid Gemini model identifier.");
+      throw new Error("Invalid Nematron model identifier.");
     }
     return cleaned;
   }
@@ -61,25 +62,25 @@
   const SUPERSCRIPTS = {
     "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
     "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
-    "+": "⁺", "-": "⁻", "n": "ⁿ",
+    "+": "⁺", "-": "⁻", "−": "⁻", "n": "ⁿ",
   };
   const SUBSCRIPTS = {
     "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
     "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
-    "+": "₊", "-": "₋",
+    "+": "₊", "-": "₋", "−": "₋",
   };
 
   function toSuperscript(str) {
-    return String(str).replace(/[0-9+\-n]/g, (c) => SUPERSCRIPTS[c] || c);
+    return String(str).replace(/[0-9+\-−n]/g, (c) => SUPERSCRIPTS[c] || c);
   }
   function toSubscript(str) {
-    return String(str).replace(/[0-9+\-]/g, (c) => SUBSCRIPTS[c] || c);
+    return String(str).replace(/[0-9+\-−]/g, (c) => SUBSCRIPTS[c] || c);
   }
 
   function repairJsonLatexEscapes(rawText) {
     let out = String(rawText || "");
     out = out.replace(
-      /(?<!\\)\\(times|theta|tau|tan|to|triangle|textbf|textit|text|therefore|top|tilde|frac|forall|flat|fbox|beta|binom|bar|big|Big|bullet|boxed|because|begin|bot|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rm|neq|ne|nu|nabla|notin|ni|natural|newline|nmid)\b/g,
+      /(?<!\\)\\(times|theta|tau|tan|to|triangle|triangleleft|textbf|textit|text|textstyle|therefore|top|tilde|tfrac|frac|forall|flat|fbox|beta|binom|bar|big|Big|bullet|boxed|because|begin|bot|boldsymbol|bmatrix|bowtie|bigotimes|bigoplus|pmatrix|vmatrix|substack|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rm|neq|ne|nu|nabla|notin|ni|natural|newline|nmid|nleq|ngeq)\b/g,
       "\\\\$1"
     );
     out = out.replace(/(?<!\\)\\(?!(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))/g, "\\\\");
@@ -93,10 +94,10 @@
     // Recover control characters produced by unescaped JSON \t, \f, \b, \r, \n in LaTeX
     const tabMap = {
       imes: "×", heta: "θ", au: "τ", an: "tan", o: "→",
-      riangle: "△", herefore: "∴", ext: "", extbf: "", extit: "",
+      riangle: "△", riangleleft: "◁", herefore: "∴", ext: "", extbf: "", extit: "", extstyle: "", frac: "\\frac",
     };
     s = s.replace(
-      /\x09(imes|heta|au|an\b|o\b|riangle|herefore|extbf|extit|ext)/g,
+      /\x09(imes|heta|au|an\b|o\b|riangleleft|riangle|herefore|extstyle|extbf|extit|ext|frac)/g,
       (_, k) => tabMap[k] || k
     );
     s = s.replace(/\x0c(rac)\b/g, "\\frac");
@@ -104,24 +105,34 @@
     s = s.replace(/\x08(eta)\b/g, "β");
     s = s.replace(/\x08(ecause)\b/g, "∵");
     s = s.replace(/\x08(inom)\b/g, "\\binom");
-    s = s.replace(/\x0d(ho|ightarrow|ight)/g, (_, k) => ({ ho: "ρ", ightarrow: "→", ight: "" }[k]));
-    s = s.replace(/\x0a(otin|eq|abla|u)\b/g, (_, k) => ({ otin: "∉", eq: "≠", abla: "∇", u: "ν" }[k]));
+    s = s.replace(/\x08(matrix|oldsymbol)\b/g, "\\b$1");
+    s = s.replace(/\x0d(ho|ightarrow|ight|angle|ceil|floor)/g, (_, k) => ({ ho: "ρ", ightarrow: "→", ight: "", angle: "⟩", ceil: "⌉", floor: "⌋" }[k]));
+    s = s.replace(/\x0a(otin|eq|abla|u|leq|geq)\b/g, (_, k) => ({ otin: "∉", eq: "≠", abla: "∇", u: "ν", leq: "≰", geq: "≱" }[k]));
+
+    // Clean PDF ligatures
+    s = s.replace(/\ufb01/g, "fi").replace(/\ufb02/g, "fl");
 
     // Strip $...$ or $$...$$ delimiters
     s = s.replace(/\$\$([^$]+)\$\$/g, "$1");
     s = s.replace(/\$([^$\n]+)\$/g, "$1");
     s = s.replace(/\\binom\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, "C($1, $2)");
+    const bbMap = { R: "ℝ", N: "ℕ", Z: "ℤ", Q: "ℚ", C: "ℂ" };
+    s = s.replace(/\\mathbb\s*\{([RNZQC])\}/g, (_, k) => bbMap[k] || k);
 
-    // Convert braceless \frac12 / \frac 1 2 and \frac{a}{b}
-    s = s.replace(/\\frac\s+([A-Za-z0-9])\s+([A-Za-z0-9])(?![A-Za-z0-9])/g, "$1/$2");
-    s = s.replace(/\\frac\s*([0-9])\s*([0-9])(?![0-9])/g, "$1/$2");
-    s = s.replace(/\\frac\s*\{([^{}]+)\}\s*([A-Za-z0-9])(?![A-Za-z0-9])/g, "$1/$2");
-    s = s.replace(/\\frac\s*([A-Za-z0-9])\s*\{([^{}]+)\}/g, "$1/$2");
-    for (let i = 0; i < 3; i += 1) {
-      s = s.replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, (_, a, b) => {
-        const simple = /^[A-Za-z0-9.π]+$/.test(a.trim()) && /^[A-Za-z0-9.π]+$/.test(b.trim());
-        return simple ? `${a}/${b}` : `(${a})/(${b})`;
+    // Convert braceless and nested \frac, \dfrac, \tfrac, \cfrac
+    s = s.replace(/\\(?:d|t|c)?frac\s+([A-Za-z0-9\-−])\s+([A-Za-z0-9])(?![A-Za-z0-9])/g, "$1/$2");
+    s = s.replace(/\\(?:d|t|c)?frac\s*(-?[0-9])\s*([0-9])(?![0-9])/g, "$1/$2");
+    s = s.replace(/\\(?:d|t|c)?frac\s*\{([^{}]+)\}\s*([A-Za-z0-9])(?![A-Za-z0-9])/g, "($1)/$2");
+    s = s.replace(/\\(?:d|t|c)?frac\s*([A-Za-z0-9])\s*\{([^{}]+)\}/g, "$1/($2)");
+    for (let i = 0; i < 5; i += 1) {
+      const nextS = s.replace(/\\(?:d|t|c)?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, (_, a, b) => {
+        const ac = a.trim();
+        const bc = b.trim();
+        const simple = /^[\-−]?[A-Za-z0-9.π]+$/.test(ac) && /^[A-Za-z0-9.π]+$/.test(bc);
+        return simple ? `${ac}/${bc}` : `(${ac})/(${bc})`;
       });
+      if (nextS === s) break;
+      s = nextS;
     }
 
     // Convert \sqrt[n]{x}, \sqrt{x}, and braceless \sqrt2
@@ -130,10 +141,10 @@
       /^[A-Za-z0-9]+$/.test(x.trim()) ? `√${x}` : `√(${x})`
     );
     s = s.replace(/\\sqrt\s*([A-Za-z0-9]+)/g, "√$1");
-    s = s.replace(/\\(?:text|mathrm|mathbf|mathit|textbf|textit|operatorname|boxed)\s*\{([^{}]+)\}/g, "$1");
-    s = s.replace(/\\vec\s*\{([^{}]+)\}/g, "$1⃗");
-    s = s.replace(/\\hat\s*\{([^{}]+)\}/g, "$1̂");
-    s = s.replace(/\\(?:bar|overline)\s*\{([^{}]+)\}/g, "$1̄");
+    s = s.replace(/\\(?:text|mathrm|mathbf|mathit|textbf|textit|boldsymbol|operatorname|mathcal|boxed)\s*\{([^{}]+)\}/g, "$1");
+    s = s.replace(/\\(?:vec|overrightarrow)\s*\{([^{}]+)\}/g, "$1⃗");
+    s = s.replace(/\\(?:hat|widehat)\s*\{([^{}]+)\}/g, "$1̂");
+    s = s.replace(/\\(?:bar|overline|widetilde)\s*\{([^{}]+)\}/g, "$1̄");
 
     const replacements = [
       [/\\times\b/g, "×"],
@@ -141,11 +152,12 @@
       [/\\cdot\b/g, "·"],
       [/\\pm\b/g, "±"],
       [/\\mp\b/g, "∓"],
-      [/\\leq?\b/g, "≤"],
-      [/\\geq?\b/g, "≥"],
-      [/\\neq?\b/g, "≠"],
-      [/\\approx\b/g, "≈"],
+      [/\\(?:leq?|leqslant)\b/g, "≤"],
+      [/\\(?:geq?|geqslant)\b/g, "≥"],
+      [/\\(?:neq?|not\s*=)\b/g, "≠"],
+      [/\\(?:approx|simeq)\b/g, "≈"],
       [/\\equiv\b/g, "≡"],
+      [/\\doteq\b/g, "≐"],
       [/\\propto\b/g, "∝"],
       [/\\infty\b/g, "∞"],
       [/\\rightarrow\b|\\to\b/g, "→"],
@@ -153,12 +165,12 @@
       [/\\leftrightarrow\b/g, "↔"],
       [/\\Rightarrow\b|\\implies\b/g, "⇒"],
       [/\\Leftrightarrow\b|\\iff\b/g, "⇔"],
-      [/\\degree\b|\^\\circ\b|\\circ\b/g, "°"],
+      [/\\degree\b|\^\s*\{\s*\\circ\s*\}|\^\s*\\circ\b|\\circ\b/g, "°"],
       [/\\therefore\b/g, "∴"],
       [/\\because\b/g, "∵"],
       [/\\forall\b/g, "∀"],
       [/\\exists\b/g, "∃"],
-      [/\\notin\b/g, "∉"],
+      [/\\(?:notin|not\s*\\in)\b/g, "∉"],
       [/\\in\b/g, "∈"],
       [/\\subseteq\b/g, "⊆"],
       [/\\subset\b/g, "⊂"],
@@ -189,11 +201,26 @@
       [/\\(?:varepsilon|epsilon)(?![A-Za-z])/g, "ε"],
       [/\\tau(?![A-Za-z])/g, "τ"],
       [/\\nabla(?![A-Za-z])/g, "∇"],
+      [/\\hbar(?![A-Za-z])/g, "ℏ"],
+      [/\\AA(?![A-Za-z])/g, "Å"],
+      [/\\ell(?![A-Za-z])/g, "ℓ"],
+      [/\\oint(?![A-Za-z])/g, "∮"],
+      [/\\iint(?![A-Za-z])/g, "∬"],
       [/\\int(?![A-Za-z])/g, "∫"],
       [/\\sum(?![A-Za-z])/g, "∑"],
+      [/\\prod(?![A-Za-z])/g, "∏"],
       [/\\partial(?![A-Za-z])/g, "∂"],
+      [/\\langle(?![A-Za-z])/g, "⟨"],
+      [/\\rangle(?![A-Za-z])/g, "⟩"],
+      [/\\lfloor(?![A-Za-z])/g, "⌊"],
+      [/\\rfloor(?![A-Za-z])/g, "⌋"],
+      [/\\lceil(?![A-Za-z])/g, "⌈"],
+      [/\\rceil(?![A-Za-z])/g, "⌉"],
+      [/\\(?:lVert|rVert)(?![A-Za-z])/g, "‖"],
+      [/\\(?:lvert|rvert)(?![A-Za-z])/g, "|"],
+      [/\\(?:cdots|ldots|dots)(?![A-Za-z])/g, "…"],
       [/\\(sin|cos|tan|cot|sec|csc|log|ln|lim|max|min)(?![A-Za-z])/g, "$1"],
-      [/\\(?:left|right)(?![A-Za-z])/g, ""],
+      [/\\(?:left|right)(?:\.|(?![A-Za-z]))/g, ""],
       [/\\(?:qquad|quad)(?![A-Za-z])/g, "  "],
       [/\\[,;:!]/g, " "],
       [/\\%/g, "%"],
@@ -203,11 +230,11 @@
       s = s.replace(pat, rep);
     }
 
-    s = s.replace(/\^\{([0-9+\-n]+)\}/g, (_, exp) => toSuperscript(exp));
+    s = s.replace(/\^\{([0-9+\-−n]+)\}/g, (_, exp) => toSuperscript(exp));
     s = s.replace(/\^\{([^{}]+)\}/g, "^($1)");
-    s = s.replace(/\^(-?[0-9]+)\b/g, (_, exp) => toSuperscript(exp));
-    s = s.replace(/_\{([0-9+\-]+)\}/g, (_, sub) => toSubscript(sub));
-    s = s.replace(/_\{([A-Za-z0-9,]+)\}/g, "_$1");
+    s = s.replace(/\^([+\-−]?[0-9]+)\b/g, (_, exp) => toSuperscript(exp));
+    s = s.replace(/_\{([0-9+\-−]+)\}/g, (_, sub) => toSubscript(sub));
+    s = s.replace(/_\{([A-Za-z0-9,+−-]+)\}/g, "_$1");
     s = s.replace(/_([0-9])(?![0-9A-Za-z])/g, (_, sub) => toSubscript(sub));
     s = s.replace(/([∫∑])([₀-₉])([A-Za-zπ0-9]+)\/([0-9]+)/g, "$1$2^($3/$4)");
     s = s.replace(/\\(?:displaystyle|textstyle|limits|nolimits)\b/g, "");
@@ -273,7 +300,7 @@
 
   function extractJsonFromText(text) {
     const cleaned = String(text || "").trim();
-    if (!cleaned) throw new Error("Gemini returned an empty response.");
+    if (!cleaned) throw new Error("Nematron returned an empty response.");
 
     const tryParse = (cand) => {
       const repaired = repairJsonLatexEscapes(cand);
@@ -364,12 +391,12 @@
       const json = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         const msg = json?.error?.message || `HTTP ${resp.status}`;
-        throw new Error(`Gemini API HTTP ${resp.status}: ${msg}`);
+        throw new Error(`Nematron API HTTP ${resp.status}: ${msg}`);
       }
       return json;
     } catch (err) {
       if (err.name === "AbortError") {
-        throw new Error(`Request timed out contacting Gemini API (${safeModel}).`);
+        throw new Error(`Request timed out contacting Nematron API (${safeModel}).`);
       }
       throw err;
     } finally {
@@ -377,18 +404,18 @@
     }
   }
 
-  async function callGeminiWithSearch({ apiKey, model, prompt, systemInstruction, temperature = 0.25, timeoutMs = 120000, useSearch = true, extraParts = null, stage = "draft" }) {
+  async function callNematronWithSearch({ apiKey, model, prompt, systemInstruction, temperature = 0.25, timeoutMs = 120000, useSearch = true, extraParts = null, stage = "draft" }) {
     const safeModel = resolveStageModelBrowser(model, stage);
     let responseJson = null;
     let lastError = null;
     let effectiveModel = safeModel;
     let fallbackNote = "";
-    const cooldowns = callGeminiWithSearch._cooldowns || (callGeminiWithSearch._cooldowns = new Map());
-    const searchCoolUntil = callGeminiWithSearch._searchCoolUntil || 0;
+    const cooldowns = callNematronWithSearch._cooldowns || (callNematronWithSearch._cooldowns = new Map());
+    const searchCoolUntil = callNematronWithSearch._searchCoolUntil || 0;
     const searchCooled = Date.now() < searchCoolUntil;
     const activeAttempts = [];
     if (useSearch && !searchCooled) activeAttempts.push([safeModel, true, Math.min(timeoutMs, 38000)]);
-    for (const cand of [safeModel, CORE_FLASH_MODEL, FAST_LITE_MODEL, FALLBACK_MODEL, "gemini-flash-latest"]) {
+    for (const cand of [safeModel, CORE_FLASH_MODEL, FAST_LITE_MODEL, FALLBACK_MODEL, "nemotron-flash-latest"]) {
       if (cand && !activeAttempts.some(([m, s]) => m === cand && !s)) {
         activeAttempts.push([cand, false, timeoutMs]);
       }
@@ -427,7 +454,7 @@
           const isTransient = isRate || lastError.includes("HTTP 503") || /UNAVAILABLE|high demand|timed out/i.test(lastError);
           const isDaily = isRate && /free_tier_requests|perday|per_day|requests per day|limit:\s*0/i.test(lastError);
           if (candSearch && (isRate || /search|google_search/i.test(lastError))) {
-            callGeminiWithSearch._searchCoolUntil = Date.now() + 600000;
+            callNematronWithSearch._searchCoolUntil = Date.now() + 600000;
           }
           if (isRate || isNotFound) {
             cooldowns.set(candModel, Date.now() + (isDaily || isNotFound ? 600000 : 60000));
@@ -443,13 +470,13 @@
         }
       }
       if (responseJson) break;
-      if (i === activeAttempts.length - 1) throw new Error(lastError || "Gemini API failed.");
+      if (i === activeAttempts.length - 1) throw new Error(lastError || "Nematron API failed.");
     }
 
     const candidates = responseJson?.candidates || [];
     if (!candidates.length) {
       const reason = responseJson?.promptFeedback?.blockReason;
-      throw new Error(`Gemini returned no candidates${reason ? ` (blocked: ${reason})` : ""}.`);
+      throw new Error(`Nematron returned no candidates${reason ? ` (blocked: ${reason})` : ""}.`);
     }
     const finishReason = String(candidates[0]?.finishReason || "STOP").toUpperCase();
     const isTruncated = finishReason === "MAX_TOKENS" || finishReason === "LENGTH";
@@ -461,7 +488,7 @@
       parsed = extractJsonFromText(fullText);
     } catch (err) {
       if (isTruncated) {
-        throw new Error(`Truncated Gemini response (finishReason=${finishReason}): ${err.message}`);
+        throw new Error(`Truncated Nematron response (finishReason=${finishReason}): ${err.message}`);
       }
       throw err;
     }
@@ -701,7 +728,7 @@ Return ONLY a single valid JSON object:
   "deletedOrExcludedTopics": ["Explicitly deleted/excluded topic for ${appearingYear}"]
 }`;
 
-    const { parsed, grounding } = await callGeminiWithSearch({
+    const { parsed, grounding } = await callNematronWithSearch({
       apiKey: payload.apiKey,
       model: payload.model || DEFAULT_MODEL,
       prompt,
@@ -779,7 +806,7 @@ Return ONLY a single valid JSON object:
 Rules:
 - 8 to 12 entries in chapterWeightage; EVERY year from ${startYear} to ${endYear} in yearByYearTrend; 4-6 in questionTypeBreakdown; 6-8 concise English-only entries in mostRepeatedConcepts; 5-6 evidence-based entries in predictedFocusNextExam (NO fake percentages).`;
 
-    const { parsed, grounding } = await callGeminiWithSearch({
+    const { parsed, grounding } = await callNematronWithSearch({
       apiKey: payload.apiKey,
       model: payload.model || DEFAULT_MODEL,
       prompt,
@@ -1059,7 +1086,7 @@ Return ONLY valid JSON:
     }
   ]
 }`;
-    const { parsed } = await callGeminiWithSearch({
+    const { parsed } = await callNematronWithSearch({
       apiKey,
       model,
       prompt,
@@ -1290,7 +1317,7 @@ STRICT RULES:
             `Stage 2/4 · Drafting Set ${setLetter}`,
             `Generating ${questionCount} ${exam} ${subject} questions matching official blueprint (attempt ${attempt + 1})...`
           );
-          const { parsed, grounding } = await callGeminiWithSearch({
+          const { parsed, grounding } = await callNematronWithSearch({
             apiKey: payload.apiKey,
             model,
             prompt,
@@ -1611,7 +1638,7 @@ Rules:
 - CRITICAL: If any item includes a non-empty detectedIssues field, you MUST NOT leave the faulty field as null — explicitly fix EVERY listed issue (e.g., for unseen figure references provide a clean labeled <svg viewBox="0 0 360 220">...</svg> in svgDiagram or rewrite fixedQuestionText self-contained; for "Duplicate MCQ options", provide 4 strictly unique values in fixedOptions and copy the right one into verifiedCorrectAnswer).
 - Write math in plain Unicode (×, ÷, √, π, ±, ≤, ≥, ≠, ∈, △, ∠, ², ³, ⁻¹) — NO $ or LaTeX backslashes.`;
 
-    const { parsed } = await callGeminiWithSearch({
+    const { parsed } = await callNematronWithSearch({
       apiKey,
       model: auditModel,
       prompt,
@@ -1678,7 +1705,7 @@ Return ONLY valid JSON:
     }
   ]
 }`;
-    const { parsed } = await callGeminiWithSearch({
+    const { parsed } = await callNematronWithSearch({
       apiKey,
       model: auditModel,
       prompt,
@@ -2316,11 +2343,22 @@ Return ONLY valid JSON:
     }
   }
 
+  function encodeMathOperatorsBrowser(text) {
+    const ops = [
+      ["+", "P"], ["-", "M"], ["=", "E"], ["<", "L"], [">", "G"], ["/", "D"], ["^", "U"],
+      ["×", "X"], ["÷", "V"], ["∫", "I"], ["√", "R"], ["±", "B"], ["≤", "Q"], ["≥", "J"],
+      ["≠", "N"], ["π", "PI"], ["θ", "TH"], ["α", "AL"], ["β", "BE"], ["γ", "GA"], ["Δ", "DL"],
+      ["ω", "OM"], ["Ω", "OHM"], ["μ", "MU"], ["λ", "LA"], ["²", "S2"], ["³", "S3"],
+    ];
+    let s = String(text || "");
+    for (const [sym, tok] of ops) s = s.split(sym).join(`_${tok}_`);
+    return s;
+  }
+
   function fingerprintTextBrowser(text) {
-    return String(text || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "")
-      .slice(0, 80);
+    return encodeMathOperatorsBrowser(normalizeMathText(String(text || "")).toLowerCase())
+      .replace(/[^a-z0-9_]+/g, "")
+      .slice(0, 120);
   }
 
   function auditBilingualEnglishOnlyBrowser(rawItem) {
@@ -2336,7 +2374,7 @@ Return ONLY valid JSON:
         }
         return true;
       });
-      return { text: kept.join("\n").trim(), stripped };
+      return { text: normalizeMathText(kept.join("\n")).trim(), stripped };
     };
 
     const qRes = stripPureHindiLines(item.questionText || "");
@@ -2390,7 +2428,7 @@ Return ONLY valid JSON:
 
   async function previewBilingualExtractionBrowser(payload) {
     if (!payload?.apiKey) {
-      throw new Error("Add your Google Gemini API key in API Settings to extract PDF/image/text PYQs in browser mode.");
+      throw new Error("Add your Google Nematron API key in API Settings to extract PDF/image/text PYQs in browser mode.");
     }
     const filename = String(payload.filename || "Uploaded_PYQ").trim();
     const examName = String(payload.examName || "12th CBSE").trim();
@@ -2417,14 +2455,15 @@ Return ONLY valid JSON:
       "You are an academic document archivist processing BILINGUAL Hindi+English Indian board examination papers. " +
       "STRICT ENGLISH-ONLY MANDATE: Detect Hindi and English versions regardless of page layout. Retain ONLY the verbatim ORIGINAL ENGLISH wording exactly as printed. " +
       "COMPLETELY EXCLUDE ALL Hindi/Devanagari text. NEVER translate, paraphrase, rewrite, or extract Hindi counterparts separately! " +
-      "NO-SPLITTING RULE: Emit EXACTLY ONE JSON question item per main printed question number (Q1, Q2, ..., QN). Keep sub-parts (a)/(b)/(c) or (i)/(ii)/(iii) inside that ONE item's questionText, attach any internal 'OR' option inside the same item separated by '[OR]', and NEVER emit section headings, general instructions, cover metadata, or cross-page duplicates as separate questions. " +
-      "Whenever a question includes a figure, circuit, ray diagram, or graph on the page, set hasDiagramOrTable: true, output tight normalized bounding box diagramBBox: [ymin, xmin, ymax, xmax] (integers 0-1000 framing ONLY that diagram), diagramDescription, and optionally crisp inline svgDiagram. " +
-      "If English text is missing or unreadable, set englishMissingOrUnreadable: true and explain in flagReason. Respond ONLY with valid JSON.";
+      "PRESERVE MATH, UNITS & STRUCTURE: Keep equations, vectors, superscripts/subscripts, units, Assertion (A)+Reason (R), Case Study passages + all subparts inside one item, and record the printed `sectionLabel` (e.g. 'Section A'). " +
+      "NO-SPLITTING RULE: Emit EXACTLY ONE JSON question item per main printed question number (Q1, Q2, ..., QN). Attach any internal 'OR' option separated by '[OR]', and NEVER emit section headings/instructions as separate questions. " +
+      "TABLES & DIAGRAMS: Extract printed tables verbatim as GitHub-Flavored Markdown in `tableMarkdown`. PRESERVE ORIGINAL DIAGRAMS (DO NOT RECREATE WITH AI): For figures/circuits/graphs/tables, set hasDiagramOrTable: true, output bounding box diagramBBox: [ymin, xmin, ymax, xmax] (0-1000) enclosing ALL labels, arrows, axes ticks, terminals, and captions without cutting edges or swapping bboxes across questions, set diagramDescription, set svgDiagram: null when page image exists, plus `secondaryDiagrams: [{label, bbox, description}]` and `optionDiagrams: [{label, bbox}]`. " +
+      "MULTI-PAGE CONTINUATIONS: Set `continuesFromPreviousPage: true` or `continuesToNextPage: true` when a question spans pages cleanly. If English text is missing/unreadable, set englishMissingOrUnreadable: true and flagReason. Respond ONLY with valid JSON.";
 
     const pageNote = pageFilter ? `Focus specifically on representative page(s): ${pageFilter}.` : "Extract all visible questions page-by-page.";
     const prompt = `Perform Bilingual Hindi+English -> ENGLISH-ONLY extraction for ${examName} ${subject} (${filename}).
 ${pageNote}
-For EVERY question with a diagram/graph/circuit on the page image, include diagramBBox: [ymin, xmin, ymax, xmax] (0-1000) framing ONLY that figure cleanly, diagramDescription, and optionally clean svgDiagram.
+For EVERY question with a diagram/graph/circuit/table on the page image, include diagramBBox: [ymin, xmin, ymax, xmax] (0-1000), diagramDescription, tableMarkdown (for tables), secondaryDiagrams, optionDiagrams, and optionally clean svgDiagram.
 Return ONLY valid JSON:
 {
   "totalPages": ${Math.max(1, renderedPages.length || 1)},
@@ -2436,18 +2475,25 @@ Return ONLY valid JSON:
       "questions": [
         {
           "originalQNo": "Q1",
+          "sectionLabel": "Section A",
           "questionText": "verbatim ENGLISH wording only (NO Hindi characters; keep equations, units, subparts, diagram labels/descriptions)",
           "chapter": "best matching prescribed chapter",
           "topic": "specific concept/topic",
           "marks": 1,
           "questionType": "MCQ | Assertion-Reason | Very Short Answer | Short Answer | Case Study | Long Answer",
           "options": ["(A) ...", "(B) ...", "(C) ...", "(D) ..."],
+          "tableMarkdown": "",
           "verifiedAnswer": "only if printed in document else ''",
           "extractionConfidence": 0.95,
+          "sourceBBox": [ymin, xmin, ymax, xmax],
           "hasDiagramOrTable": false,
           "diagramBBox": [ymin, xmin, ymax, xmax],
           "diagramDescription": "",
+          "secondaryDiagrams": [],
+          "optionDiagrams": [],
           "svgDiagram": null,
+          "continuesFromPreviousPage": false,
+          "continuesToNextPage": false,
           "englishMissingOrUnreadable": false,
           "flagReason": "",
           "hindiCounterpartsExcluded": 1,
@@ -2464,15 +2510,15 @@ ${plainText ? `\nDocument Excerpt:\n${plainText.slice(0, 22000)}` : ""}`;
       const batchBlocks = batchPagesSlice
         .map((rp) =>
           rp.imageDataUrl
-            ? `--- PAGE ${rp.pageNumber} (IMAGE ATTACHED${rp.text ? " + TEXT" : ""}) ---${rp.text ? `\n${String(rp.text).slice(0, 4500)}` : ""}`
-            : `--- PAGE ${rp.pageNumber} TEXT ---\n${String(rp.text || "").slice(0, 7500)}`
+            ? `--- PAGE ${rp.pageNumber} (HYBRID IMAGE ATTACHED${rp.text ? " + TEXT" : ""}) ---${rp.text ? `\n${String(rp.text).slice(0, 15000)}` : ""}`
+            : `--- PAGE ${rp.pageNumber} TEXT ---\n${String(rp.text || "").slice(0, 15000)}`
         )
         .join("\n");
       const batchPrompt = `Perform Bilingual Hindi+English -> ENGLISH-ONLY extraction for ${examName} ${subject} (${filename}).
 Extract strictly for requested pageNumber(s): [${pageNumsStr}].
-NO-SPLITTING RULE: Emit EXACTLY ONE JSON question item per main printed question number (Q1, Q2, ..., QN). Keep sub-parts (a)/(b)/(c) or (i)/(ii)/(iii) inside ONE questionText; keep internal OR choices inside the same item separated by '[OR]'; NEVER repeat Hindi translations or emit instructions/headers as questions.
+NO-SPLITTING RULE: Emit EXACTLY ONE JSON question item per main printed question number (Q1, Q2, ..., QN). Put current section header in sectionLabel; keep sub-parts (a)/(b)/(c) or (i)/(ii)/(iii) inside ONE questionText; keep internal OR choices inside the same item separated by '[OR]'; NEVER repeat Hindi translations or emit instructions/headers as questions.
 CRITICAL COMPLETENESS RULE: Include a JSON entry inside "pages" for EVERY requested pageNumber ([${pageNumsStr}]). If a page is blank or instructions-only, set "questions": [] and "noQuestionsReason".
-For EVERY question with a diagram/graph/circuit on a page image, include diagramBBox: [ymin, xmin, ymax, xmax] (0-1000) framing ONLY that figure cleanly, diagramDescription, and optionally clean svgDiagram.
+For EVERY question with a diagram/graph/circuit/table on a page image, include diagramBBox: [ymin, xmin, ymax, xmax] (0-1000), diagramDescription, tableMarkdown (for tables), secondaryDiagrams, optionDiagrams, and optionally clean svgDiagram.
 Return ONLY valid JSON matching schema:
 {
   "pages": [
@@ -2484,18 +2530,25 @@ Return ONLY valid JSON matching schema:
       "questions": [
         {
           "originalQNo": "Q1",
+          "sectionLabel": "Section A",
           "questionText": "verbatim ENGLISH wording only (NO Hindi characters; keep equations, units, subparts, diagram labels/descriptions)",
           "chapter": "best matching prescribed chapter",
           "topic": "specific concept/topic",
           "marks": 1,
           "questionType": "MCQ | Assertion-Reason | Very Short Answer | Short Answer | Case Study | Long Answer",
           "options": ["(A) ...", "(B) ...", "(C) ...", "(D) ..."],
+          "tableMarkdown": "",
           "verifiedAnswer": "",
           "extractionConfidence": 0.95,
+          "sourceBBox": [ymin, xmin, ymax, xmax],
           "hasDiagramOrTable": false,
           "diagramBBox": [ymin, xmin, ymax, xmax],
           "diagramDescription": "",
+          "secondaryDiagrams": [],
+          "optionDiagrams": [],
           "svgDiagram": null,
+          "continuesFromPreviousPage": false,
+          "continuesToNextPage": false,
           "englishMissingOrUnreadable": false,
           "flagReason": "",
           "hindiCounterpartsExcluded": 1,
@@ -2520,7 +2573,7 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
       let parsedRes;
       let grounding;
       try {
-        const res = await callGeminiWithSearch({
+        const res = await callNematronWithSearch({
           apiKey: payload.apiKey,
           model: payload.model || DEFAULT_MODEL,
           prompt: batchPrompt,
@@ -2529,7 +2582,7 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
           timeoutMs: 140000,
           useSearch: false,
           extraParts: batchExtraParts,
-          stage: "ocr",
+          stage: batchExtraParts?.length ? "ocr-vision" : "ocr",
         });
         parsedRes = res.parsed;
         grounding = res.grounding;
@@ -2569,8 +2622,17 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
 
     async function cropNormalizedFromPageUrl(pageDataUrl, bbox) {
       if (!pageDataUrl || !Array.isArray(bbox) || bbox.length !== 4 || typeof document === "undefined") return "";
-      const [ymin, xmin, ymax, xmax] = bbox.map((v) => Number(v));
-      if (![ymin, xmin, ymax, xmax].every(Number.isFinite) || ymax <= ymin + 10 || xmax <= xmin + 10) return "";
+      let [y1, x1, y2, x2] = bbox.map((v) => Number(v));
+      if (![y1, x1, y2, x2].every(Number.isFinite)) return "";
+      const maxAbs = Math.max(Math.abs(y1), Math.abs(x1), Math.abs(y2), Math.abs(x2));
+      if (maxAbs > 0 && maxAbs <= 1.05) {
+        y1 *= 1000; x1 *= 1000; y2 *= 1000; x2 *= 1000;
+      }
+      const ymin = Math.max(0, Math.min(y1, y2));
+      const ymax = Math.min(1000, Math.max(y1, y2));
+      const xmin = Math.max(0, Math.min(x1, x2));
+      const xmax = Math.min(1000, Math.max(x1, x2));
+      if (ymax <= ymin + 4 || xmax <= xmin + 4) return "";
       try {
         const img = await new Promise((resolve, reject) => {
           const im = new Image();
@@ -2585,8 +2647,8 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
         const ny1 = Math.min(1, ymax / 1000 + pad);
         const sx = Math.round(nx0 * img.naturalWidth);
         const sy = Math.round(ny0 * img.naturalHeight);
-        const sw = Math.max(24, Math.round((nx1 - nx0) * img.naturalWidth));
-        const sh = Math.max(24, Math.round((ny1 - ny0) * img.naturalHeight));
+        const sw = Math.max(16, Math.round((nx1 - nx0) * img.naturalWidth));
+        const sh = Math.max(16, Math.round((ny1 - ny0) * img.naturalHeight));
         const canvas = document.createElement("canvas");
         canvas.width = sw;
         canvas.height = sh;
@@ -2594,7 +2656,8 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, sw, sh);
         ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
-        return canvas.toDataURL("image/png");
+        const pngUrl = canvas.toDataURL("image/png");
+        return pngUrl.length > 300000 ? canvas.toDataURL("image/jpeg", 0.90) : pngUrl;
       } catch (_) {
         return "";
       }
@@ -2653,25 +2716,91 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
     let filteredDupOrNoiseCount = 0;
     const perPageCleanMap = new Map();
 
+    const NEEDS_DIAGRAM_RE = /\b(?:figure|fig\.?|circuit\s+diagram|circuit\s+shown|given\s+circuit|given\s+figure|shown\s+(?:in\s+the\s+)?(?:below|above|figure|diagram|graph)|adjacent\s+fig|following\s+(?:table|graph|figure)|ray\s+diagram|v-?i\s+graph|energy\s+level\s+diagram|plot\s+shown)\b/i;
+
     for (const pg of pagesIn) {
       const pNum = Number(pg.pageNumber || previewPages.length + 1);
       const pRef = `Page ${pNum}`;
       const pageImgPreview = pageImgMap.get(pNum) || fallbackImgUrl || "";
+      const pgQs = Array.isArray(pg.questions) ? pg.questions : [];
       const auditedForPg = [];
-      for (const q of pg.questions || []) {
+      const seenBBoxes = [];
+      const totalOnPg = Math.max(1, pgQs.length);
+      for (let qIdx = 0; qIdx < pgQs.length; qIdx += 1) {
+        const q = pgQs[qIdx];
         if (!q.needsManualReview && !DEVANAGARI_RE.test(q.questionText || "") && isBoilerplateNonQuestionBrowser(q.questionText, q.originalQNo)) {
           filteredDupOrNoiseCount += 1;
           continue;
         }
         let diagramImage = q.diagramImage || "";
+        let flagReasonExtra = q.flagReason || "";
+        let missingDiagFlag = Boolean(q.needsManualReview);
+        const needsDiag = Boolean(q.hasDiagramOrTable || NEEDS_DIAGRAM_RE.test(q.questionText || ""));
+        if (Array.isArray(q.diagramBBox) && q.diagramBBox.length === 4) {
+          const nb = q.diagramBBox.map(Number);
+          if (nb.every(Number.isFinite)) {
+            const [y0, x0, y1, x1] = [Math.min(nb[0], nb[2]), Math.min(nb[1], nb[3]), Math.max(nb[0], nb[2]), Math.max(nb[1], nb[3])];
+            const overlap = seenBBoxes.find((sb) => {
+              if (sb.qno === (q.originalQNo || "")) return false;
+              const ix = Math.max(0, Math.min(x1, sb.x1) - Math.max(x0, sb.x0));
+              const iy = Math.max(0, Math.min(y1, sb.y1) - Math.max(y0, sb.y0));
+              const inter = ix * iy;
+              const union = Math.max(1, (x1 - x0) * (y1 - y0) + (sb.x1 - sb.x0) * (sb.y1 - sb.y0) - inter);
+              return inter / union >= 0.70;
+            });
+            if (overlap) {
+              missingDiagFlag = true;
+              flagReasonExtra = `${flagReasonExtra ? `${flagReasonExtra} | ` : ""}Colliding diagram bbox across questions on Page ${pNum} — verify figure association.`;
+            }
+            seenBBoxes.push({ qno: q.originalQNo || "", y0, x0, y1, x1 });
+          }
+        }
         if (!diagramImage && pageImgPreview && Array.isArray(q.diagramBBox)) {
           diagramImage = await cropNormalizedFromPageUrl(pageImgPreview, q.diagramBBox);
+        }
+        if (!diagramImage && pageImgPreview && needsDiag && !String(q.tableMarkdown || "").trim()) {
+          const bandH = Math.max(320, Math.round(920 / totalOnPg));
+          const fy0 = Math.max(15, Math.min(975 - bandH, Math.round((qIdx / totalOnPg) * 860)));
+          const fbBox = [fy0, 35, Math.min(985, fy0 + bandH), 965];
+          diagramImage = await cropNormalizedFromPageUrl(pageImgPreview, fbBox);
+          if (diagramImage) {
+            missingDiagFlag = true;
+            flagReasonExtra = `${flagReasonExtra ? `${flagReasonExtra} | ` : ""}Diagram bounding box missing or unreliable — retained original page crop for manual verification.`;
+          }
+        }
+        const secondaryDiagrams = [];
+        if (Array.isArray(q.secondaryDiagrams)) {
+          for (let si = 0; si < q.secondaryDiagrams.length; si += 1) {
+            const sd = q.secondaryDiagrams[si];
+            const obj = sd && typeof sd === "object" && !Array.isArray(sd) ? { ...sd } : { label: `Fig ${si + 2}`, bbox: Array.isArray(sd) ? sd : null };
+            if (!obj.image && pageImgPreview && Array.isArray(obj.bbox)) {
+              obj.image = await cropNormalizedFromPageUrl(pageImgPreview, obj.bbox);
+            }
+            secondaryDiagrams.push(obj);
+          }
+        }
+        const optionDiagrams = [];
+        if (Array.isArray(q.optionDiagrams)) {
+          for (let oi = 0; oi < q.optionDiagrams.length; oi += 1) {
+            const od = q.optionDiagrams[oi];
+            const obj = od && typeof od === "object" && !Array.isArray(od) ? { ...od } : { label: `(${String.fromCharCode(65 + (oi % 4))})`, bbox: Array.isArray(od) ? od : null };
+            if (!obj.image && pageImgPreview && Array.isArray(obj.bbox)) {
+              obj.image = await cropNormalizedFromPageUrl(pageImgPreview, obj.bbox);
+            }
+            optionDiagrams.push(obj);
+          }
         }
         const cleanQ = auditBilingualEnglishOnlyBrowser({
           ...q,
           diagramImage,
-          hasDiagramOrTable: Boolean(q.hasDiagramOrTable || diagramImage || q.svgDiagram),
+          svgDiagram: diagramImage ? "" : (q.svgDiagram || ""),
+          needsManualReview: missingDiagFlag,
+          flagReason: flagReasonExtra,
+          secondaryDiagrams,
+          optionDiagrams,
+          hasDiagramOrTable: Boolean(q.hasDiagramOrTable || diagramImage || q.svgDiagram || q.tableMarkdown || secondaryDiagrams.length || optionDiagrams.length),
           pageRef: q.pageRef || pRef,
+          pageNumber: pNum,
           examName,
           subject,
           examYear: q.examYear || payload.examYear || null,
@@ -2681,7 +2810,11 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
         });
         const fpQ = fingerprintTextBrowser(cleanQ.questionText);
         const { base, sub, isOr } = canonicalQNoPartsBrowser(cleanQ.originalQNo);
-        let matched = dedupedAllQuestions.find((ex) => ex._fp === fpQ) || (base ? byBaseNo.get(base) : null);
+        const secNorm = String(cleanQ.sectionLabel || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        const baseKey = base ? `${secNorm}::${base}` : "";
+        let matched = dedupedAllQuestions.find((ex) => ex._fp === fpQ)
+          || (cleanQ.continuesFromPreviousPage && dedupedAllQuestions.length ? dedupedAllQuestions[dedupedAllQuestions.length - 1] : null)
+          || (baseKey ? byBaseNo.get(baseKey) : null);
         if (!matched && !base) {
           matched = dedupedAllQuestions.find((ex) => {
             const { jacc, contain } = simScoresBrowser(cleanQ.questionText, ex.questionText);
@@ -2696,26 +2829,38 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
               matched.questionText = cleanQ.questionText;
               matched._fp = fpQ;
             }
-            if (!matched.options?.length && cleanQ.options?.length) matched.options = cleanQ.options;
-            if (!matched.diagramImage && cleanQ.diagramImage) {
-              matched.diagramImage = cleanQ.diagramImage;
-              matched.hasDiagramOrTable = true;
-            }
           } else if (isOr || /^\s*OR\b/i.test(cleanQ.questionText)) {
             if (!matched.questionText.includes("[OR]") && !matched.questionText.toLowerCase().includes(cleanQ.questionText.slice(0, 40).toLowerCase())) {
               matched.questionText = `${matched.questionText}\n[OR]\n${cleanQ.questionText}`;
             }
-          } else if (sub || matched.questionText.length < 800) {
+          } else if (cleanQ.continuesFromPreviousPage || sub || matched.questionText.length < 1200) {
             const tag = sub && !cleanQ.questionText.trim().startsWith("(") ? `(${sub}) ` : "";
             if (!matched.questionText.toLowerCase().includes(cleanQ.questionText.slice(0, 40).toLowerCase())) {
               matched.questionText = `${matched.questionText}\n${tag}${cleanQ.questionText}`;
             }
           }
+          if (!matched.options?.length && cleanQ.options?.length) matched.options = cleanQ.options;
+          if (!matched.tableMarkdown && cleanQ.tableMarkdown) {
+            matched.tableMarkdown = cleanQ.tableMarkdown;
+            matched.hasDiagramOrTable = true;
+          }
+          if (!matched.diagramImage && cleanQ.diagramImage) {
+            matched.diagramImage = cleanQ.diagramImage;
+            matched.hasDiagramOrTable = true;
+          }
+          if (!matched.secondaryDiagrams?.length && cleanQ.secondaryDiagrams?.length) {
+            matched.secondaryDiagrams = cleanQ.secondaryDiagrams;
+            matched.hasDiagramOrTable = true;
+          }
+          if (!matched.optionDiagrams?.length && cleanQ.optionDiagrams?.length) {
+            matched.optionDiagrams = cleanQ.optionDiagrams;
+            matched.hasDiagramOrTable = true;
+          }
           continue;
         }
         cleanQ._fp = fpQ;
         dedupedAllQuestions.push(cleanQ);
-        if (base) byBaseNo.set(base, cleanQ);
+        if (baseKey) byBaseNo.set(baseKey, cleanQ);
         if (cleanQ.containsRemainingHindi) devRem += 1;
         if (cleanQ.needsManualReview) flaggedCnt += 1;
         hindiExcluded += Number(cleanQ.hindiLinesStripped || 0);
@@ -2726,7 +2871,7 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
       previewPages.push({
         pageNumber: pNum,
         pageRef: pRef,
-        originalExcerpt: pg.originalExcerpt || (plainText ? plainText.slice(0, 3500) : `[Gemini Multimodal OCR processed Page ${pNum} of ${filename}]`),
+        originalExcerpt: pg.originalExcerpt || (plainText ? plainText.slice(0, 3500) : `[Nematron Multimodal OCR processed Page ${pNum} of ${filename}]`),
         pageImagePreview: pageImgPreview,
         hasDevanagariOnOriginalPage: Boolean(pg.hasDevanagariOnOriginalPage ?? DEVANAGARI_RE.test(plainText)),
         extractedQuestions: auditedForPg,
@@ -2922,33 +3067,90 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
       }))
       .sort((a, b) => b.conceptualRepetitionCount - a.conceptualRepetitionCount);
 
+    const patternClusters = [...patMap.entries()]
+      .map(([pattern, count]) => ({ pattern, count, matchCategory: "Pattern repetition" }))
+      .filter((p) => p.count > 1);
+
+    const summarizeBrowserCat = (members, matchCategory) => {
+      const yrGroups = new Map();
+      const refs = members.map((m) => {
+        const y = m.examYear ? Number(m.examYear) : null;
+        if (y) {
+          if (!yrGroups.has(y)) yrGroups.set(y, []);
+          yrGroups.get(y).push(m);
+        }
+        return {
+          id: m.id,
+          year: m.examYear,
+          paperCode: m.paperCode || m.paperSetCode || "Code N/A",
+          setNumber: m.setNumber || "",
+          paperSetCode: m.paperSetCode || "Set N/A",
+          qNo: m.originalQNo || "Q?",
+          sourcePdf: m.sourcePdf || "Upload",
+          pageRef: m.pageRef || (m.pageNumber ? `Page ${m.pageNumber}` : ""),
+          matchCategory,
+          matchingConfidence: matchCategory === "Exact repetition" ? 0.98 : 0.72,
+          supportingEvidence: `${matchCategory} match in ${m.chapter || "subject"}`,
+          label: `${m.examYear || "Year N/A"} - ${m.paperSetCode || m.sourcePdf || "Set N/A"} (${m.originalQNo || "Q?"})`,
+        };
+      });
+      const orderedYears = [...yrGroups.keys()].sort((a, b) => a - b);
+      const sameYearMultiSetYears = orderedYears.filter((y) => (yrGroups.get(y) || []).length > 1);
+      return {
+        matchCategory,
+        totalPaperSetAppearances: members.length,
+        totalDistinctYears: orderedYears.length,
+        examinationYears: orderedYears,
+        appearsAcrossDifferentYears: orderedYears.length > 1,
+        sameYearMultiSetYears,
+        originalQuestionNumbers: refs.map((x) => x.qNo),
+        paperCodes: refs.map((x) => x.paperCode),
+        setNumbers: refs.map((x) => x.setNumber),
+        paperSetCodes: refs.map((x) => x.paperSetCode),
+        sourcePdfs: refs.map((x) => x.sourcePdf),
+        pageRefs: refs.map((x) => x.pageRef),
+        matchingConfidence: refs.length ? refs[0].matchingConfidence : 0,
+        supportingEvidence: { summary: `${matchCategory} across ${members.length} verified paper-set appearance(s)` },
+        sourceReferences: refs,
+      };
+    };
+
     const questionRepetitionIndex = [...exMap.values()].map((exMembers) => {
       const r = exMembers[0];
       const ecid = r.exactClusterId || r.fingerprint;
       const ccid = r.conceptualClusterId || `${r.chapter || "General"}::${r.topic || ecid}`;
       const conMembers = (conMap.get(ccid) || []).filter((m) => (m.exactClusterId || m.fingerprint) !== ecid);
-      const combined = [...exMembers, ...conMembers];
-      const yrs = [...new Set(combined.map((m) => Number(m.examYear)).filter(Boolean))].sort((a, b) => b - a);
+      const patTag = r.patternTag || derivePatternTagBrowser(r.questionText, r.questionType, r.hasDiagramOrTable);
+      const exclIds = new Set([...exMembers, ...conMembers].map((m) => m.id));
+      const patMembers = rows.filter((m) => !exclIds.has(m.id) && (m.patternTag || derivePatternTagBrowser(m.questionText, m.questionType, m.hasDiagramOrTable)) === patTag);
+
+      const exCat = summarizeBrowserCat(exMembers, "Exact repetition");
+      const conCat = summarizeBrowserCat(conMembers, "Conceptual repetition");
+      const patCat = summarizeBrowserCat(patMembers, "Pattern repetition");
+      const matchCategory = exMembers.length > 1 ? "Exact repetition" : (conMembers.length ? "Conceptual repetition" : (patMembers.length ? "Pattern repetition" : "Standalone historical PYQ"));
+      const combinedYrs = [...new Set([...exMembers, ...conMembers].map((m) => Number(m.examYear)).filter(Boolean))].sort((a, b) => b - a);
       return {
         id: r.id,
         questionText: r.questionText,
         chapter: r.chapter,
         topic: r.topic,
-        patternTag: r.patternTag || derivePatternTagBrowser(r.questionText, r.questionType, r.hasDiagramOrTable),
-        totalAppearancesAcrossSets: combined.length,
-        distinctYearsCount: yrs.length,
-        exactRepetitionCount: exMembers.length,
-        conceptualRepetitionCount: conMembers.length,
-        appearedYears: yrs,
-        sourceReferences: combined.map((m) => ({
-          year: m.examYear,
-          paperCode: m.paperSetCode || "Code N/A",
-          qNo: m.originalQNo || "Q?",
-          sourcePdf: m.sourcePdf || "Upload",
-          label: `${m.examYear || "Year N/A"} - ${m.paperSetCode || m.sourcePdf || "Set N/A"} (${m.originalQNo || "Q?"})`,
-        })),
+        patternTag: patTag,
+        matchCategory,
+        exactRepetition: exCat,
+        conceptualRepetition: conCat,
+        patternRepetition: patCat,
+        exactRepetitionCount: exCat.totalPaperSetAppearances,
+        exactDistinctYearsCount: exCat.totalDistinctYears,
+        conceptualRepetitionCount: conCat.totalPaperSetAppearances,
+        conceptualDistinctYearsCount: conCat.totalDistinctYears,
+        patternRepetitionCount: patCat.totalPaperSetAppearances,
+        patternDistinctYearsCount: patCat.totalDistinctYears,
+        distinctYearsCount: combinedYrs.length,
+        appearedYears: exCat.examinationYears,
+        sourceReferences: [...exCat.sourceReferences, ...conCat.sourceReferences],
+        categoriesCombined: false,
       };
-    }).sort((a, b) => b.exactRepetitionCount - a.exactRepetitionCount || b.distinctYearsCount - a.distinctYearsCount);
+    }).sort((a, b) => (b.exactRepetitionCount > 1 ? b.exactRepetitionCount : 0) - (a.exactRepetitionCount > 1 ? a.exactRepetitionCount : 0) || b.conceptualRepetitionCount - a.conceptualRepetitionCount);
 
     const conceptFrequencies = [...conceptYears.entries()].map(([concept, yrSet]) => {
       const yearsList = [...yrSet].sort((a, b) => a - b);
@@ -2977,10 +3179,12 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
       chapterDistribution: [...chMap.values()].map((c) => ({ ...c, yearsSeen: [...c.years].sort(), sharePercent: Number(((c.questionCount / rows.length) * 100).toFixed(1)) })),
       topicDistribution: [...tpMap.values()].map((t) => ({ ...t, yearsSeen: [...t.years].sort() })),
       patternRepetitionSummary: [...patMap.entries()].map(([pattern, count]) => ({ pattern, count, sharePercent: Number(((count / rows.length) * 100).toFixed(1)) })),
+      patternClusters,
       exactDuplicateClusters,
       conceptualClusters,
       questionRepetitionIndex: questionRepetitionIndex.slice(0, 40),
       variationClusters: exactDuplicateClusters,
+      categoriesCombined: false,
     };
   }
 
@@ -3002,6 +3206,7 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
       const fp = fingerprintTextBrowser(clean.questionText);
       const yr = clean.examYear || examYear || null;
       const sc = clean.paperSetCode || paperSetCode || "";
+      const secNorm = String(clean.sectionLabel || "").toLowerCase().replace(/[^a-z0-9]/g, "");
       const mBase = String(clean.originalQNo || "").match(/(?:Q\.?\s*|Question\s*)?(\d{1,3})\b/i);
       const cBase = mBase ? mBase[1] : "";
       const dup = db.questions.find((x) => {
@@ -3010,12 +3215,23 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
             String(x.examName || "").toLowerCase() === String(clean.examName || examName).toLowerCase() &&
             String(x.subject || "").toLowerCase() === String(clean.subject || subject).toLowerCase()) {
           if (x.fingerprint === fp) return true;
+          const xSec = String(x.sectionLabel || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+          if (secNorm && xSec && secNorm !== xSec) return false;
           const xb = String(x.originalQNo || "").match(/(?:Q\.?\s*|Question\s*)?(\d{1,3})\b/i)?.[1] || "";
           if (cBase && xb && cBase === xb) return true;
         }
         return false;
       });
       if (dup) {
+        if (clean.continuesFromPreviousPage && clean.questionText.length > 10 && !dup.questionText.includes(clean.questionText.slice(0, 35))) {
+          dup.questionText = `${dup.questionText}\n${clean.questionText}`;
+          dup.fingerprint = fingerprintTextBrowser(dup.questionText);
+        }
+        if (!dup.options?.length && clean.options?.length) dup.options = clean.options;
+        if (!dup.tableMarkdown && clean.tableMarkdown) { dup.tableMarkdown = clean.tableMarkdown; dup.hasDiagramOrTable = true; }
+        if (!dup.diagramImage && clean.diagramImage && String(clean.diagramImage).length <= 320000) { dup.diagramImage = clean.diagramImage; dup.hasDiagramOrTable = true; }
+        if (!dup.secondaryDiagrams?.length && clean.secondaryDiagrams?.length) { dup.secondaryDiagrams = clean.secondaryDiagrams; dup.hasDiagramOrTable = true; }
+        if (!dup.optionDiagrams?.length && clean.optionDiagrams?.length) { dup.optionDiagrams = clean.optionDiagrams; dup.hasDiagramOrTable = true; }
         duplicatesOrVariationsLinked += 1;
         continue;
       }
@@ -3039,22 +3255,27 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
         exactClusterId,
         conceptualClusterId,
         originalQNo: clean.originalQNo || "",
+        sectionLabel: clean.sectionLabel || "",
         chapter: clean.chapter || "",
         topic: clean.topic || "",
         marks: Number(clean.marks || 1),
         questionType: clean.questionType || "Subjective",
         questionText: clean.questionText,
         options: clean.options || [],
+        tableMarkdown: clean.tableMarkdown || "",
         verifiedAnswer: clean.verifiedAnswer || "",
         solutionText: clean.solutionText || "",
         sourcePdf: clean.sourcePdf || filename,
         pageRef: clean.pageRef || "",
+        pageNumber: Number(clean.pageNumber || 0),
         extractionConfidence: clean.extractionConfidence,
         verificationStatus: verStatus,
         needsManualReview: clean.needsManualReview,
         reviewReason: clean.reviewReason || "",
-        hasDiagramOrTable: Boolean(clean.hasDiagramOrTable || clean.diagramImage || clean.svgDiagram || clean.diagramSpec),
-        diagramImage: String(clean.diagramImage || "").length <= 220000 ? String(clean.diagramImage || "") : "",
+        hasDiagramOrTable: Boolean(clean.hasDiagramOrTable || clean.diagramImage || clean.svgDiagram || clean.diagramSpec || clean.tableMarkdown || (clean.secondaryDiagrams || []).length || (clean.optionDiagrams || []).length),
+        diagramImage: String(clean.diagramImage || "").length <= 320000 ? String(clean.diagramImage || "") : "",
+        secondaryDiagrams: Array.isArray(clean.secondaryDiagrams) ? clean.secondaryDiagrams : [],
+        optionDiagrams: Array.isArray(clean.optionDiagrams) ? clean.optionDiagrams : [],
         svgDiagram: String(clean.svgDiagram || "").slice(0, 25000),
         diagramSpec: clean.diagramSpec || null,
         diagramDescription: String(clean.diagramDescription || "").slice(0, 500),
@@ -3074,10 +3295,23 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
     };
   }
 
-  function updatePyqRecordBrowser(qid, nextStatus) {
+  function updatePyqRecordBrowser(qid, nextStatus, patch = {}) {
     const db = loadBrowserPyqBank();
     const rec = db.questions.find((q) => Number(q.id) === Number(qid));
     if (!rec) return null;
+    const p = patch && typeof patch === "object" ? patch : {};
+    if (typeof p.questionText === "string") rec.questionText = p.questionText.trim();
+    if (Array.isArray(p.options)) rec.options = p.options.map((o) => String(o || "").trim()).filter(Boolean);
+    if (typeof p.verifiedAnswer === "string") rec.verifiedAnswer = p.verifiedAnswer.trim();
+    if (typeof p.solutionText === "string") rec.solutionText = p.solutionText.trim();
+    if (typeof p.chapter === "string") rec.chapter = p.chapter.trim();
+    if (typeof p.topic === "string") rec.topic = p.topic.trim();
+    if (p.marks !== undefined && p.marks !== null && p.marks !== "") rec.marks = Number(p.marks);
+    if (p.examYear !== undefined && p.examYear !== null && p.examYear !== "") rec.examYear = Number(p.examYear);
+    if (typeof p.paperSetCode === "string") rec.paperSetCode = p.paperSetCode.trim();
+    if (typeof p.originalQNo === "string") rec.originalQNo = p.originalQNo.trim();
+    rec.fingerprint = fingerprintTextBrowser(rec.questionText || "");
+    rec.languageAudit = DEVANAGARI_RE.test(rec.questionText || "") ? "flagged_hindi_mixed" : "english_only";
     if (nextStatus === "verified" && DEVANAGARI_RE.test(rec.questionText || "")) {
       rec.verificationStatus = "flagged_uncertain";
       rec.needsManualReview = true;
@@ -3085,13 +3319,18 @@ ${batchBlocks}${plainText && !renderedPages.length ? `\nDocument Excerpt:\n${pla
     } else {
       rec.verificationStatus = nextStatus;
       rec.needsManualReview = nextStatus === "flagged_uncertain";
+      rec.reviewReason = nextStatus === "flagged_uncertain" ? "Kept flagged for review after manual edit." : "";
+      if (nextStatus === "verified") {
+        rec.autoVerifyStatus = "Verified";
+        rec.autoVerifyReport = { status: "Verified", issues: [], checksRun: ["manual_review_edit"], note: "Manually corrected and verified by reviewer." };
+      }
     }
     saveBrowserPyqBank(db);
     return { question: rec, evidence: analyzeEvidenceBrowser({ examName: rec.examName, subject: rec.subject }) };
   }
 
   async function repairFlaggedQuestionsBrowser({ questionIds = [], examName = "", subject = "", sourcePdf = "", pageImagesMap = {}, repairNote = "Incorrect or misaligned diagram/text; re-extract accurately from PDF page.", autoVerify = false, model = DEFAULT_MODEL, apiKey = "" } = {}) {
-    if (!apiKey) throw new Error("Add your Google Gemini API key in API Settings to repair flagged diagrams/questions.");
+    if (!apiKey) throw new Error("Add your Google Nematron API key in API Settings to repair flagged diagrams/questions.");
     const db = loadBrowserPyqBank();
     const idSet = Array.isArray(questionIds) && questionIds.length ? new Set(questionIds.map(Number)) : null;
     const exLow = String(examName || "").toLowerCase();
@@ -3168,7 +3407,7 @@ Return ONLY valid JSON:
   "svgDiagram": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 200'>...</svg> or null",
   "englishMissingOrUnreadable": false
 }`;
-      const { parsed } = await callGeminiWithSearch({
+      const { parsed } = await callNematronWithSearch({
         apiKey,
         model: model || DEFAULT_MODEL,
         prompt,
@@ -3352,7 +3591,7 @@ Return ONLY valid JSON:
       { number: 3, title: "Historical Period Covered", content: ev.distinctYears.length ? `${ev.distinctYears[0]}–${ev.distinctYears[ev.distinctYears.length - 1]}` : "0 historical papers ingested in browser archive yet." },
       { number: 4, title: "Number of Authentic Papers Analysed", content: `${ev.verifiedPaperCount} paper(s), ${ev.verifiedQuestionCount} question(s) (${ev.approvedVerifiedCount} verified, ${ev.flaggedReviewCount} flagged).` },
       { number: 5, title: "Source Documents", items: ev.sourceDocuments.length ? ev.sourceDocuments : ["No historical documents committed in browser PYQ Bank yet."] },
-      { number: 6, title: "Extraction Methodology (Bilingual English-Only Protocol)", content: "Extracts verbatim English wording via Gemini Multimodal PDF/OCR and isolates/excludes Devanagari Hindi without ever translating Hindi into English." },
+      { number: 6, title: "Extraction Methodology (Bilingual English-Only Protocol)", content: "Extracts verbatim English wording via Nematron Multimodal PDF/OCR and isolates/excludes Devanagari Hindi without ever translating Hindi into English." },
       { number: 7, title: "Verification Methodology", content: "Bilingual confidence checks, manual sign-off queue, and pre-export quality assurance checks." },
       { number: 8, title: "Chapter-Wise Question Distribution", items: (ev.chapterDistribution || []).length ? ev.chapterDistribution.map((c) => `${c.chapter}: ${c.questionCount} PYQ(s) (${c.sharePercent}%)`) : ["Insufficient historical data in browser PYQ Bank."] },
       { number: 9, title: "Topic-Wise Question Distribution", items: (ev.topicDistribution || []).length ? ev.topicDistribution.slice(0, 15).map((t) => `${t.chapter} -> ${t.topic}: ${t.questionCount} record(s)`) : ["Insufficient historical data."] },
@@ -3386,7 +3625,7 @@ Return ONLY valid JSON:
   }
 
   async function regenerateSingleQuestionBrowser({ paper, questionNumber, instruction = "", model, apiKey }) {
-    if (!apiKey) throw new Error("Add your Google Gemini API key in API Settings first.");
+    if (!apiKey) throw new Error("Add your Google Nematron API key in API Settings first.");
     const qNum = Number(questionNumber);
     let targetQ = null;
     const otherQs = [];
@@ -3409,7 +3648,7 @@ Guidance: ${instruction || "Generate a fresh, unambiguous, syllabus-compliant re
 Do NOT duplicate:\n${otherQs.slice(0, 22).join("\n")}
 Return ONLY JSON:
 {"question": {"number": ${qNum}, "type": "${targetQ.type || "Subjective"}", "marks": ${Number(targetQ.marks || 1)}, "chapter": "${targetQ.chapter || ""}", "unit": "${targetQ.unit || ""}", "difficulty": "${targetQ.difficulty || "Medium"}", "probabilityTag": "AI Regenerated", "pyqReference": "Regenerated Slot", "questionText": "...", "options": ${JSON.stringify(targetQ.options || [])}, "stepByStepSolution": "...", "correctAnswer": "...", "orQuestion": null}}`;
-    const { parsed } = await callGeminiWithSearch({ apiKey, model: model || DEFAULT_MODEL, prompt, systemInstruction: sysInst, temperature: 0.25, timeoutMs: 90000, useSearch: false });
+    const { parsed } = await callNematronWithSearch({ apiKey, model: model || DEFAULT_MODEL, prompt, systemInstruction: sysInst, temperature: 0.25, timeoutMs: 90000, useSearch: false });
     const newQ = parsed?.question;
     if (!newQ || !newQ.questionText) throw new Error("Model failed to return replacement question.");
     newQ.number = qNum;
@@ -3428,7 +3667,7 @@ Return ONLY JSON:
   }
 
   async function verifySingleQuestionBrowser({ paper, questionNumber, model, apiKey }) {
-    if (!apiKey) throw new Error("Add your Google Gemini API key in API Settings to re-verify answer keys in browser mode.");
+    if (!apiKey) throw new Error("Add your Google Nematron API key in API Settings to re-verify answer keys in browser mode.");
     const qNum = Number(questionNumber);
     let targetQ = null;
     for (const sec of paper?.sections || []) {
@@ -3454,7 +3693,7 @@ Return ONLY JSON:
   }
 
   async function regenerateSectionBrowser({ paper, sectionIndex, instruction = "", model, apiKey }) {
-    if (!apiKey) throw new Error("Add your Google Gemini API key in API Settings first.");
+    if (!apiKey) throw new Error("Add your Google Nematron API key in API Settings first.");
     const cloned = structuredClone(paper);
     const secIdx = Number(sectionIndex);
     const targetSec = (cloned.sections || [])[secIdx];
@@ -3478,7 +3717,7 @@ Guidance: ${instruction || "Regenerate this section with fresh, distinct, high-y
 Required question slots:\n${JSON.stringify(slotSpecs)}
 Do NOT duplicate questions from other sections:\n${otherQs.slice(0, 25).join("\n")}
 Return ONLY JSON: {"questions": [ ... ]}`;
-    const { parsed } = await callGeminiWithSearch({ apiKey, model: model || DEFAULT_MODEL, prompt, systemInstruction: sysInst, temperature: 0.28, timeoutMs: 120000, useSearch: false });
+    const { parsed } = await callNematronWithSearch({ apiKey, model: model || DEFAULT_MODEL, prompt, systemInstruction: sysInst, temperature: 0.28, timeoutMs: 120000, useSearch: false });
     const newQs = (parsed?.questions || []).filter((q) => q && typeof q === "object");
     if (newQs.length !== slotSpecs.length) throw new Error(`Expected ${slotSpecs.length} questions for section, got ${newQs.length}.`);
     newQs.forEach((nq, i) => {

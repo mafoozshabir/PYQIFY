@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Exampoint AI - Local Web Server & Google Gemini Search Grounding Proxy.
+Exampoint AI - Local Web Server & Google Nematron Search Grounding Proxy.
 
 Zero third-party dependencies: runs using Python 3.9+ standard library.
 Serves the frontend from ./public and exposes JSON API endpoints for
 10-year PYQ analysis and AI-predicted sample paper generation powered by
-Google Gemini API + Google Search Grounding.
+Google Nematron API + Google Search Grounding.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import urllib.request
 
 import docx_exporter
 import exam_configs
+import pdf_verifier
 import pyq_engine
 import research_report
 import verifiers
@@ -43,58 +44,61 @@ ALLOWED_STATIC_FILES = {
     "app.js",
     "demo_data.js",
     "gemini_client.js",
+    "nemotron_client.js",
 }
 
 DEFAULT_MODEL = "smart-hybrid"
-CORE_FLASH_MODEL = "gemini-3-flash-preview"
-AUDIT_REASONING_MODEL = "gemini-3-flash-preview"
-FAST_LITE_MODEL = "gemini-3.1-flash-lite"
-FALLBACK_MODEL = "gemini-flash-lite-latest"
+CORE_FLASH_MODEL = "nemotron-3-flash-preview"
+AUDIT_REASONING_MODEL = "nemotron-3-flash-preview"
+FAST_LITE_MODEL = "nemotron-3.1-flash-lite"
+FALLBACK_MODEL = "nemotron-flash-lite-latest"
 
 AVAILABLE_MODELS = [
     {
         "id": "smart-hybrid",
-        "label": "Smart Hybrid AI (Gemini 3-Flash + 3.1-Flash-Lite + SymPy — Recommended)",
-        "description": "Drafts, audits & repairs diagrams with Gemini 3-Flash (instant fallback to 3.1-Flash-Lite on quota) + fast batch OCR on 3.1-Flash-Lite + SymPy proof",
+        "label": "Smart Hybrid AI (Nematron 3-Flash + 3.1-Flash-Lite + SymPy — Recommended)",
+        "description": "Drafts, audits & repairs diagrams with Nematron 3-Flash (instant fallback to 3.1-Flash-Lite on quota) + fast batch OCR on 3.1-Flash-Lite + SymPy proof",
     },
     {
-        "id": "gemini-3.1-flash-lite",
-        "label": "Gemini 3.1 Flash-Lite (Fastest — High Quota)",
+        "id": "nemotron-3.1-flash-lite",
+        "label": "Nematron 3.1 Flash-Lite (Fastest — High Quota)",
         "description": "Fast, zero-wait model backed by SymPy & Physics deterministic verification",
     },
     {
-        "id": "gemini-3-flash-preview",
-        "label": "Gemini 3 Flash Preview (Deep STEM Reasoning & Vision)",
+        "id": "nemotron-3-flash-preview",
+        "label": "Nematron 3 Flash Preview (Deep STEM Reasoning & Vision)",
         "description": "Strongest Flash mathematical & visual reasoning (auto-falls back cleanly if RPM-throttled)",
     },
     {
-        "id": "gemini-flash-lite-latest",
-        "label": "Gemini Flash-Lite Latest (Reliable Backup)",
+        "id": "nemotron-flash-lite-latest",
+        "label": "Nematron Flash-Lite Latest (Reliable Backup)",
         "description": "Rolling latest high-quota Flash-Lite alias",
     },
     {
-        "id": "gemini-flash-latest",
-        "label": "Gemini Flash Latest",
-        "description": "Rolling latest Gemini Flash alias",
+        "id": "nemotron-flash-latest",
+        "label": "Nematron Flash Latest",
+        "description": "Rolling latest Nematron Flash alias",
     },
     {
-        "id": "gemini-3.1-pro-preview",
-        "label": "Gemini 3.1 Pro Preview (Pro Reasoning Tier)",
+        "id": "nemotron-3.1-pro-preview",
+        "label": "Nematron 3.1 Pro Preview (Pro Reasoning Tier)",
         "description": "Deep reasoning model (requires paid/Pro quota tier)",
     },
 ]
 
 
 def resolve_stage_model(selected_model: str, stage: str = "draft") -> str:
-    """Resolve optimal Gemini model for the requested pipeline stage under smart-hybrid routing."""
+    """Resolve optimal Nematron model for the requested pipeline stage under smart-hybrid routing."""
     cleaned = validate_model_name(selected_model or DEFAULT_MODEL)
-    if cleaned in ("gemini-3.5-flash", "gemini-2.5-flash"):
+    if cleaned in ("nemotron-3.5-flash", "nemotron-2.5-flash"):
         return CORE_FLASH_MODEL
-    if cleaned in ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite"):
+    if cleaned in ("nemotron-3.5-flash-lite", "nemotron-2.5-flash-lite"):
         return FAST_LITE_MODEL
     if cleaned != "smart-hybrid":
         return cleaned
     st = (stage or "draft").lower()
+    if st in ("ocr-vision", "ocr-complex"):
+        return CORE_FLASH_MODEL
     if st in ("ocr", "extract", "syllabus"):
         return FAST_LITE_MODEL
     if st in ("audit", "critic", "repair", "rank-booster", "jee-advanced"):
@@ -122,28 +126,42 @@ def load_dotenv(path: Path, override: bool = False) -> None:
         pass
 
 
+def get_server_api_key() -> str:
+    """Resolve the server-side API key from .env or environment (NEMOTRON_API_KEY with legacy GEMINI_API_KEY fallback)."""
+    load_dotenv(ENV_PATH, override=True)
+    return (
+        os.environ.get("NEMOTRON_API_KEY", "").strip()
+        or os.environ.get("GEMINI_API_KEY", "").strip()
+    )
+
+
 def get_api_key(payload: dict) -> str:
-    """Resolve Gemini API key from request payload or live .env environment."""
+    """Resolve API key from request payload or server environment."""
     user_key = str(payload.get("apiKey") or "").strip()
     if user_key:
         return user_key
-    load_dotenv(ENV_PATH, override=True)
-    return os.environ.get("GEMINI_API_KEY", "").strip()
+    return get_server_api_key()
 
 
-def validate_model_name(model: str) -> str:
+def validate_model_name(model: str, service: str = "nemotron") -> str:
     """Ensure model name contains only safe identifier characters."""
     cleaned = (model or DEFAULT_MODEL).strip()
-    if not re.fullmatch(r"[a-zA-Z0-9._-]+", cleaned):
-        raise ValueError("Invalid Gemini model identifier.")
+    if service == "nemotron":
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", cleaned):
+            raise ValueError("Invalid Nematron model identifier.")
+    elif service == "nemotron":
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", cleaned):
+            raise ValueError("Invalid Nematron model identifier.")
+    else:
+        raise ValueError(f"Unknown service: {service}")
     return cleaned
 
 
 def extract_json_from_text(text: str) -> dict:
-    """Parse JSON from Gemini response text, tolerating markdown fences and LaTeX escapes."""
+    """Parse JSON from Nematron response text, tolerating markdown fences and LaTeX escapes."""
     cleaned = text.strip()
     if not cleaned:
-        raise ValueError("Gemini returned an empty response.")
+        raise ValueError("Nematron returned an empty response.")
 
     def _try_parse(candidate: str):
         repaired = docx_exporter.repair_json_latex_escapes(candidate)
@@ -178,7 +196,7 @@ def extract_json_from_text(text: str) -> dict:
 
 
 def extract_grounding_sources(response_json: dict) -> dict:
-    """Extract search queries and clickable web sources from Gemini groundingMetadata."""
+    """Extract search queries and clickable web sources from Nematron groundingMetadata."""
     candidates = response_json.get("candidates") or []
     if not candidates:
         return {"searchQueries": [], "webSources": []}
@@ -227,8 +245,8 @@ def _set_job_progress(job_id: str, stage: str, detail: str) -> None:
                 _JOB_PROGRESS.pop(k, None)
 
 
-def _pace_gemini_dispatch() -> None:
-    """Space outgoing Gemini API calls smoothly; slows slightly after 429 to stay inside 15 RPM."""
+def _pace_nemotron_dispatch() -> None:
+    """Space outgoing Nematron API calls smoothly; slows slightly after 429 to stay inside 15 RPM."""
     global _LAST_DISPATCH_TS
     with _PACE_LOCK:
         now = time.monotonic()
@@ -247,14 +265,18 @@ def _post_generate_content(
     use_search: bool,
     timeout: int,
     extra_parts: list[dict] = None,
+    service: str = "nemotron",
 ) -> dict:
-    """Execute a single Gemini generateContent HTTP request."""
-    _pace_gemini_dispatch()
-    safe_model = validate_model_name(model)
-    endpoint = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{urllib.parse.quote(safe_model, safe='')}:generateContent"
-    )
+    """Execute a single LLM generateContent HTTP request (Nematron or Nematron)."""
+    _pace_nemotron_dispatch()
+    safe_model = validate_model_name(model, service=service)
+    if service == "nemotron":
+        endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
+    else:
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{urllib.parse.quote(safe_model, safe='')}:generateContent"
+        )
 
     gen_config = {
         "temperature": temperature,
@@ -296,12 +318,12 @@ def _post_generate_content(
             message = err_json.get("error", {}).get("message") or err_body
         except json.JSONDecodeError:
             message = err_body or str(err)
-        raise RuntimeError(f"Gemini API HTTP {err.code}: {message}") from err
+        raise RuntimeError(f"Nematron API HTTP {err.code}: {message}") from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise RuntimeError(f"Network/timeout error contacting Gemini API ({safe_model}): {err}") from err
+        raise RuntimeError(f"Network/timeout error contacting Nematron API ({safe_model}): {err}") from err
 
 
-def call_gemini_with_search(
+def call_nemotron_with_search(
     api_key: str,
     model: str,
     prompt: str,
@@ -311,18 +333,49 @@ def call_gemini_with_search(
     use_search: bool = True,
     extra_parts: list[dict] = None,
 ) -> tuple[dict, dict]:
-    """Call Gemini generateContent with optional Google Search grounding and rate-limit retry/fallback."""
+    """Call Nematron generateContent with optional Google Search grounding and rate-limit retry/fallback."""
     safe_model = resolve_stage_model(model, "draft")
     fallback_note = ""
     effective_model = safe_model
     response_json = None
+
+    # Deterministic cache: avoid redundant non-vision API calls (no search, no inline images/files).
+    cache_key = ""
+    if not use_search and not extra_parts and temperature <= 0.2:
+        cache_payload = {
+            "v": 1,
+            "model": safe_model,
+            "prompt": prompt,
+            "system": system_instruction,
+            "temperature": round(float(temperature), 3),
+        }
+        cache_key = hashlib.sha256(json.dumps(cache_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        cached = PYQ_BANK.get_cached_api_response(cache_key)
+        if cached and isinstance(cached.get("response"), dict):
+            cached_resp = cached["response"]
+            cands = cached_resp.get("candidates") or []
+            if cands:
+                parts = cands[0].get("content", {}).get("parts") or []
+                answer_parts = [p for p in parts if isinstance(p, dict) and not p.get("thought")] or parts
+                text_chunks = [p.get("text", "") for p in answer_parts if "text" in p]
+                full_text = "\n".join(text_chunks).strip()
+                try:
+                    parsed_cached = extract_json_from_text(full_text)
+                    grounding_cached = extract_grounding_sources(cached_resp)
+                    grounding_cached["effectiveModel"] = cached.get("modelName") or safe_model
+                    grounding_cached["finishReason"] = str(cands[0].get("finishReason") or "STOP").upper()
+                    grounding_cached["truncated"] = False
+                    grounding_cached["cacheHit"] = True
+                    return parsed_cached, grounding_cached
+                except Exception:
+                    pass
 
     global _SEARCH_COOLDOWN_UNTIL
     attempts = []
     search_cooled = time.monotonic() < _SEARCH_COOLDOWN_UNTIL
     if use_search and not search_cooled:
         attempts.append((safe_model, True, min(timeout, 38)))
-    for cand in (safe_model, CORE_FLASH_MODEL, FAST_LITE_MODEL, FALLBACK_MODEL, "gemini-flash-latest"):
+    for cand in (safe_model, CORE_FLASH_MODEL, FAST_LITE_MODEL, FALLBACK_MODEL, "nemotron-flash-latest"):
         if cand and not any(m == cand and not s for (m, s, _) in attempts):
             attempts.append((cand, False, timeout))
 
@@ -387,16 +440,16 @@ def call_gemini_with_search(
         if response_json is not None:
             break
         if idx == len(attempts) - 1:
-            raise RuntimeError(last_error or "Gemini API failed.")
+            raise RuntimeError(last_error or "Nematron API failed.")
 
     if response_json is None:
-        raise RuntimeError(last_error or "Gemini API failed.")
+        raise RuntimeError(last_error or "Nematron API failed.")
 
     candidates = response_json.get("candidates") or []
     if not candidates:
         block_reason = response_json.get("promptFeedback", {}).get("blockReason")
         raise RuntimeError(
-            f"Gemini returned no candidates{f' (blocked: {block_reason})' if block_reason else ''}."
+            f"Nematron returned no candidates{f' (blocked: {block_reason})' if block_reason else ''}."
         )
 
     finish_reason = str(candidates[0].get("finishReason") or "STOP").upper()
@@ -410,7 +463,7 @@ def call_gemini_with_search(
         parsed = extract_json_from_text(full_text)
     except Exception as exc:
         if is_truncated:
-            raise RuntimeError(f"Truncated Gemini response (finishReason={finish_reason}): {exc}") from exc
+            raise RuntimeError(f"Truncated Nematron response (finishReason={finish_reason}): {exc}") from exc
         raise
     grounding = extract_grounding_sources(response_json)
     grounding["effectiveModel"] = effective_model
@@ -418,6 +471,11 @@ def call_gemini_with_search(
     grounding["truncated"] = is_truncated
     if fallback_note:
         grounding["fallbackNote"] = fallback_note
+    if cache_key and not is_truncated:
+        try:
+            PYQ_BANK.set_cached_api_response(cache_key, response_json, cache_kind="nemotron_json", model_name=effective_model, ttl_seconds=86400)
+        except Exception:
+            pass
     return parsed, grounding
 
 
@@ -486,7 +544,7 @@ def fetch_syllabus(api_key: str, model: str, payload: dict) -> tuple[dict, dict]
     if cached and (time.monotonic() - cached[0]) < 3600.0:
         return json.loads(json.dumps(cached[1])), dict(cached[2])
     sys_inst, prompt = build_syllabus_prompt(payload)
-    syl, grounding = call_gemini_with_search(
+    syl, grounding = call_nemotron_with_search(
         api_key=api_key,
         model=model,
         prompt=prompt,
@@ -1069,7 +1127,7 @@ Rules:
   * If `detectedIssues` mentions Duplicate MCQ options or projection/replacement ambiguity: fix all options/wording explicitly.
 - Write all math in crisp plain Unicode (×, ÷, √, π, ±, ≤, ≥, ≠, ∈, △, ∠, ², ³, ⁻¹) — NO `$` or LaTeX backslashes."""
 
-    res, _ = call_gemini_with_search(
+    res, _ = call_nemotron_with_search(
         api_key=api_key,
         model=audit_model,
         prompt=prompt,
@@ -1147,7 +1205,7 @@ Return ONLY valid JSON:
   ]
 }}"""
 
-    res, _ = call_gemini_with_search(
+    res, _ = call_nemotron_with_search(
         api_key=api_key,
         model=audit_model,
         prompt=prompt,
@@ -1473,6 +1531,12 @@ def audit_and_repair_paper(api_key: str, model: str, paper: dict, appearing_year
             break
 
     paper["practiceDisclaimer"] = "PRACTICE SAMPLE PAPER (AI-GENERATED RESEARCH MATERIAL — NOT AN OFFICIAL EXAMINATION PAPER)"
+    mode_up = f"{paper.get('paperMode') or ''} {paper.get('focusTitle') or ''} {paper.get('paperTitle') or ''}".upper()
+    if "PREDICTED" in mode_up:
+        paper["predictionDisclaimer"] = (
+            "PREDICTED PRACTICE DISCLOSURE: Grounded in historical chapter weightage and recurring trends only; "
+            "NO question is guaranteed to appear in the board examination."
+        )
     paper["answerKeyTitle"] = (
         f"OFFICIAL MARKING SCHEME & SOLUTIONS ({paper.get('qpCode') or paper.get('setLabel') or 'SET-A'})"
         if paper.get("sourceOrigin") == "official_board_sqp"
@@ -1549,7 +1613,7 @@ Return ONLY valid JSON:
     }}
   ]
 }}"""
-    repaired, _ = call_gemini_with_search(
+    repaired, _ = call_nemotron_with_search(
         api_key=api_key,
         model=model,
         prompt=prompt,
@@ -1786,7 +1850,7 @@ def generate_multiple_papers(api_key: str, model: str, payload: dict) -> tuple[l
             )
             try:
                 draft_stage = "rank-booster" if (effective_set_idx == 4 or "advanced" in exam.lower()) else "draft"
-                paper, grounding = call_gemini_with_search(
+                paper, grounding = call_nemotron_with_search(
                     api_key=api_key,
                     model=resolve_stage_model(model, draft_stage),
                     prompt=prompt,
@@ -1861,7 +1925,7 @@ def generate_multiple_papers(api_key: str, model: str, payload: dict) -> tuple[l
 
 
 class ExampointHandler(BaseHTTPRequestHandler):
-    """HTTP request handler serving static UI and Gemini API endpoints."""
+    """HTTP request handler serving static UI and Nematron API endpoints."""
 
     server_version = "ExampointAI/1.0"
 
@@ -1880,7 +1944,7 @@ class ExampointHandler(BaseHTTPRequestHandler):
 
     def _prepare_vision_inline_part(self, img_bytes: bytes, mime_type: str = "image/png") -> dict:
         mtype = (mime_type or "image/png").strip() or "image/png"
-        if len(img_bytes) > 650_000 and (mtype == "image/png" or img_bytes[:4] == b"\x89PNG"):
+        if len(img_bytes) > 1_200_000 and (mtype == "image/png" or img_bytes[:4] == b"\x89PNG"):
             try:
                 import subprocess
                 import tempfile
@@ -1890,7 +1954,7 @@ class ExampointHandler(BaseHTTPRequestHandler):
                     with open(src, "wb") as fh:
                         fh.write(img_bytes)
                     subprocess.run(
-                        ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "86", src, "--out", dst],
+                        ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "92", src, "--out", dst],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=12,
@@ -1904,6 +1968,92 @@ class ExampointHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         return {"inlineData": {"mimeType": mtype, "data": base64.b64encode(img_bytes).decode("ascii")}}
+
+    def _build_pdf_verification_callbacks(self, api_key_v: str, model_name: str):
+        """Build independent visual verification & targeted reprocessing callbacks for a PDF/image/text source."""
+        # Separate independent model tier (`audit`) so extractor never approves its own output
+        audit_model = resolve_stage_model(str(model_name or DEFAULT_MODEL), "audit")
+
+        def _independent_verify(rec: dict, page_png: bytes | None, crop_bytes: bytes | None, source_span: str) -> dict:
+            sys_v = (
+                "You are an independent QA auditor verifying an extracted examination question against the original PDF page image or source text. "
+                "Do NOT assume the extracted text or diagram is correct. Independently read the question printed on the original source "
+                "and compare numbers, negative signs, exponents, fractions, mathematical symbols, physical units, MCQ options, tables, and diagrams. "
+                "Respond ONLY with valid JSON."
+            )
+            pr = f"""Independently verify {rec.get('originalQNo') or 'question'} on {rec.get('pageRef') or 'Page 1'} ({rec.get('examName')} {rec.get('subject')}).
+Extracted Question Text:
+{rec.get('questionText') or ''}
+Extracted Options: {json.dumps(rec.get('options') or [])}
+Extracted Table: {rec.get('tableMarkdown') or 'none'}
+Native Source Span Reference:
+{source_span[:4000]}
+
+Return JSON:
+{{
+  "independentSourceText": "verbatim English text read independently from source page/text",
+  "diagramRequiredOnPage": false,
+  "diagramMatchesQuestion": true,
+  "diagramIssueNote": "",
+  "tablePresentInSource": false,
+  "issues": []
+}}"""
+            parts = []
+            if page_png:
+                parts.append(self._prepare_vision_inline_part(page_png, "image/png"))
+            if crop_bytes:
+                parts.append(self._prepare_vision_inline_part(crop_bytes, "image/png"))
+            res_obj, _ = call_nemotron_with_search(
+                api_key=api_key_v,
+                model=audit_model,
+                prompt=pr,
+                system_instruction=sys_v,
+                temperature=0.0,
+                timeout=90,
+                use_search=False,
+                extra_parts=parts or None,
+            )
+            return res_obj if isinstance(res_obj, dict) else {}
+
+        def _reprocess_region(rec: dict, page_png: bytes | None, reg_png: bytes | None, reg_text: str, issues: list, attempt: int) -> dict:
+            sys_r = (
+                "You are performing targeted re-extraction of ONE specific failing region on a source page. "
+                "Read ONLY the verbatim English wording, exact numbers, negative signs, exponents, symbols, units, 4 MCQ options, tables (`tableMarkdown`), "
+                "and full diagram bbox `[ymin, xmin, ymax, xmax]` (0-1000 on full page) directly visible in the original page/region images or source text. Respond ONLY with valid JSON."
+            )
+            issue_list = "; ".join(str(i.get("message") or "") for i in issues)
+            pr = f"""Reprocess attempt #{attempt} for {rec.get('originalQNo') or ''} ({rec.get('pageRef') or ''}).
+Issues detected by independent verifier: {issue_list}
+Native region text reference:
+{reg_text[:4500]}
+
+Return JSON:
+{{
+  "questionText": "...",
+  "options": ["(A) ...", "(B) ...", "(C) ...", "(D) ..."],
+  "tableMarkdown": "",
+  "diagramBBox": null,
+  "hasDiagramOrTable": false,
+  "evidenceSupported": true
+}}"""
+            parts = []
+            if reg_png:
+                parts.append(self._prepare_vision_inline_part(reg_png, "image/png"))
+            if page_png:
+                parts.append(self._prepare_vision_inline_part(page_png, "image/png"))
+            res_obj, _ = call_nemotron_with_search(
+                api_key=api_key_v,
+                model=audit_model,
+                prompt=pr,
+                system_instruction=sys_r,
+                temperature=0.0,
+                timeout=90,
+                use_search=False,
+                extra_parts=parts or None,
+            )
+            return res_obj if isinstance(res_obj, dict) else {}
+
+        return _independent_verify, _reprocess_region
 
     def _read_binary_job_upload(self, max_bytes: int = 250_000_000) -> tuple[bytes, dict]:
         try:
@@ -1949,7 +2099,7 @@ class ExampointHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "serverKeyConfigured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+                    "serverKeyConfigured": bool(get_server_api_key()),
                     "defaultModel": DEFAULT_MODEL,
                     "models": AVAILABLE_MODELS,
                     "sympyAvailable": verifiers._SYMPY_AVAILABLE,
@@ -2046,6 +2196,64 @@ class ExampointHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"jobs": jobs})
             return
 
+        if path == "/api/pyq/quality-dashboard":
+            qs = urllib.parse.parse_qs(parsed.query or "")
+            exam_name = (qs.get("exam") or [""])[0].strip()
+            subject = (qs.get("subject") or [""])[0].strip()
+            try:
+                win_years = max(3, min(int((qs.get("windowYears") or ["15"])[0]), 25))
+            except (TypeError, ValueError):
+                win_years = 15
+            dashboard = PYQ_BANK.get_quality_dashboard(exam_name=exam_name, subject=subject, window_years=win_years)
+            self._send_json(200, {"dashboard": dashboard})
+            return
+
+        if path == "/api/pyq/logs":
+            qs = urllib.parse.parse_qs(parsed.query or "")
+            job_id = (qs.get("jobId") or [""])[0].strip()
+            source_pdf = (qs.get("sourcePdf") or [""])[0].strip()
+            level = (qs.get("level") or [""])[0].strip()
+            try:
+                limit = max(1, min(int((qs.get("limit") or ["80"])[0]), 300))
+            except (TypeError, ValueError):
+                limit = 80
+            logs = PYQ_BANK.get_processing_logs(job_id=job_id, source_pdf=source_pdf, level=level, limit=limit)
+            self._send_json(200, {"logs": logs})
+            return
+
+        if path == "/api/pyq/source-documents":
+            qs = urllib.parse.parse_qs(parsed.query or "")
+            exam_name = (qs.get("exam") or [""])[0].strip()
+            subject = (qs.get("subject") or [""])[0].strip()
+            auth_filter = (qs.get("authenticityStatus") or [""])[0].strip()
+            docs = PYQ_BANK.list_source_documents(
+                exam_name=exam_name,
+                subject=subject,
+                authenticity_status=auth_filter,
+            )
+            self._send_json(
+                200,
+                {
+                    "sourceDocuments": docs,
+                    "authenticityStatuses": list(pyq_engine.VALID_DOC_AUTH_STATUSES),
+                    "officialAuthorityDomains": list(pyq_engine.OFFICIAL_AUTHORITY_DOMAINS),
+                },
+            )
+            return
+
+        if path == "/api/pyq/question-traceability":
+            qs = urllib.parse.parse_qs(parsed.query or "")
+            try:
+                qid = int((qs.get("id") or ["0"])[0])
+            except (TypeError, ValueError):
+                qid = 0
+            trace = PYQ_BANK.get_question_traceability(qid) if qid else None
+            if not trace:
+                self._send_json(404, {"error": f"Question traceability not found for id={qid}."})
+                return
+            self._send_json(200, {"traceability": trace})
+            return
+
         if path == "/api/pyq/source-page-image":
             qs = urllib.parse.parse_qs(parsed.query or "")
             source_pdf = (qs.get("sourcePdf") or [""])[0].strip()
@@ -2069,6 +2277,21 @@ class ExampointHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(img_bytes)))
             self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(img_bytes)
+            return
+
+        if path == "/api/pyq/asset":
+            qs = urllib.parse.parse_qs(parsed.query or "")
+            rel_path = (qs.get("path") or [""])[0].strip()
+            img_bytes = PYQ_BANK.get_crop_asset_bytes(rel_path)
+            if not img_bytes:
+                self._send_json(404, {"error": "Diagram asset not found."})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(img_bytes)))
+            self.send_header("Cache-Control", "public, max-age=86400")
             self.end_headers()
             self.wfile.write(img_bytes)
             return
@@ -2098,8 +2321,11 @@ class ExampointHandler(BaseHTTPRequestHandler):
             "/api/pyq/commit-batch",
             "/api/pyq/verify-record",
             "/api/pyq/verify-all",
+            "/api/pyq/verify-pdf",
+            "/api/pyq/archive/verify",
             "/api/pyq/repair-flagged",
             "/api/pyq/delete",
+            "/api/pyq/document-authenticity",
             "/api/pyq/ingest",
             "/api/pyq/job/start",
             "/api/pyq/job/process-batch",
@@ -2135,7 +2361,11 @@ class ExampointHandler(BaseHTTPRequestHandler):
             subject = str(payload.get("subject") or "Physics").strip()
             academic_session = str(payload.get("academicSession") or "").strip()
             paper_set_code = str(payload.get("paperSetCode") or "").strip()
+            paper_code = str(payload.get("paperCode") or "").strip()
+            set_number = str(payload.get("setNumber") or "").strip()
             paper_cat = str(payload.get("paperCategory") or "").strip()
+            off_url = str(payload.get("officialSourceUrl") or payload.get("officialEvidenceUrl") or "").strip()
+            off_ref = str(payload.get("officialRef") or payload.get("officialEvidenceRef") or "").strip()
             plain_text = str(payload.get("plainText") or "").strip()
             mime_type = str(payload.get("mimeType") or "").strip()
             try:
@@ -2152,6 +2382,39 @@ class ExampointHandler(BaseHTTPRequestHandler):
                 raw_bytes, parsed_mime = pyq_engine.decode_base64_payload(raw_b64)
                 mime_type = mime_type or parsed_mime
             client_pages = int(payload.get("clientTotalPages") or 0) or None
+            is_zip_upload = bool(raw_bytes) and (
+                filename.lower().endswith(".zip")
+                or "zip" in mime_type.lower()
+                or raw_bytes[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+            )
+            if is_zip_upload:
+                try:
+                    archive_res = PYQ_BANK.start_archive_extraction_jobs(
+                        filename=filename,
+                        raw_bytes=raw_bytes,
+                        board=board,
+                        exam_name=exam_name,
+                        subject=subject,
+                        exam_year=exam_year,
+                        academic_session=academic_session,
+                        paper_set_code=paper_set_code,
+                        paper_code=paper_code,
+                        set_number=set_number,
+                        paper_category=paper_cat,
+                        official_evidence_url=off_url,
+                        official_evidence_ref=off_ref,
+                        batch_size=batch_size,
+                        resume=bool(payload.get("resume", True)),
+                        skip_if_completed=bool(payload.get("skipDuplicates", False)),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"Failed to analyze ZIP archive: {exc}"})
+                    return
+                self._send_json(200, archive_res)
+                return
             job_res = PYQ_BANK.start_or_resume_extraction_job(
                 filename=filename,
                 raw_bytes=raw_bytes,
@@ -2163,7 +2426,11 @@ class ExampointHandler(BaseHTTPRequestHandler):
                 exam_year=exam_year,
                 academic_session=academic_session,
                 paper_set_code=paper_set_code,
+                paper_code=paper_code,
+                set_number=set_number,
                 paper_category=paper_cat,
+                official_evidence_url=off_url,
+                official_evidence_ref=off_ref,
                 batch_size=batch_size,
                 resume=bool(payload.get("resume", True)),
                 client_total_pages=client_pages,
@@ -2210,6 +2477,7 @@ class ExampointHandler(BaseHTTPRequestHandler):
                 paper_set_code=payload.get("paperSetCode"),
                 original_q_no=payload.get("originalQNo"),
                 review_reason=payload.get("reviewReason"),
+                options=payload.get("options") if isinstance(payload.get("options"), list) else None,
             )
             if not updated:
                 self._send_json(404, {"error": f"PYQ record #{qid} not found."})
@@ -2227,10 +2495,156 @@ class ExampointHandler(BaseHTTPRequestHandler):
             self._send_json(200, {**res, "evidence": evidence})
             return
 
+        if path == "/api/pyq/verify-pdf":
+            source_pdf = str(payload.get("sourcePdf") or "").strip()
+            if not source_pdf:
+                self._send_json(400, {"error": "sourcePdf is required for automatic PDF verification."})
+                return
+            exam_name = str(payload.get("examName") or "").strip()
+            subject = str(payload.get("subject") or "").strip()
+            try:
+                max_retries = max(0, min(5, int(payload.get("maxRetries") if payload.get("maxRetries") is not None else 2)))
+            except (TypeError, ValueError):
+                max_retries = 2
+            api_key_v = get_api_key(payload)
+            det_only = bool(payload.get("deterministicOnly")) or not bool(api_key_v)
+            engine = pdf_verifier.PdfVerificationEngine(PYQ_BANK)
+            ind_fn, reproc_fn = (None, None) if det_only else self._build_pdf_verification_callbacks(
+                api_key_v, str(payload.get("model") or DEFAULT_MODEL)
+            )
+            report = engine.verify_pdf_extraction(
+                source_pdf=source_pdf,
+                exam_name=exam_name,
+                subject=subject,
+                max_retries=max_retries,
+                independent_verify_fn=ind_fn,
+                reprocess_region_fn=reproc_fn,
+            )
+            eff_exam = report.get("examName") or exam_name or "12th CBSE"
+            eff_subj = report.get("subject") or subject or "Mathematics"
+            evidence = PYQ_BANK.analyze_evidence(exam_name=eff_exam, subject=eff_subj)
+            questions = PYQ_BANK.list_questions(exam_name=eff_exam, subject=eff_subj, limit=500)
+            self._send_json(200, {"report": report, "evidence": evidence, "questions": questions})
+            return
+
+        if path == "/api/pyq/archive/verify":
+            sources = [str(s).strip() for s in (payload.get("sources") or []) if str(s).strip()]
+            if not sources:
+                self._send_json(400, {"error": "sources[] is required for archive post-extraction double-check."})
+                return
+            exam_name = str(payload.get("examName") or "").strip()
+            subject = str(payload.get("subject") or "").strip()
+            api_key_v = get_api_key(payload)
+            det_only = bool(payload.get("deterministicOnly")) or not bool(api_key_v)
+            try:
+                max_retries = max(0, min(5, int(payload.get("maxRetries") if payload.get("maxRetries") is not None else 2)))
+            except (TypeError, ValueError):
+                max_retries = 2
+
+            # Stage 1: deterministic cleanup & issue detection across every archive source
+            det_res = PYQ_BANK.verify_and_fix_questions(
+                sources=sources,
+                exam_name=exam_name,
+                subject=subject,
+                auto_verify_clean=bool(payload.get("autoVerifyClean", True)),
+            )
+
+            # Stage 2: independent source-backed verification + evidence-supported auto-reprocessing
+            source_reports: list[dict[str, Any]] = []
+            if not bool(payload.get("skipDeepVerify")):
+                engine = pdf_verifier.PdfVerificationEngine(PYQ_BANK)
+                ind_fn, reproc_fn = (None, None) if det_only else self._build_pdf_verification_callbacks(
+                    api_key_v, str(payload.get("model") or DEFAULT_MODEL)
+                )
+                per_src_checked = {str(p.get("sourcePdf") or ""): int(p.get("checkedCount") or 0) for p in det_res.get("perSource") or []}
+                for src in sources:
+                    if per_src_checked.get(src, 0) <= 0:
+                        source_reports.append({"sourcePdf": src, "checkedCount": 0, "skipped": True, "reason": "No extracted questions"})
+                        continue
+                    try:
+                        rep = engine.verify_pdf_extraction(
+                            source_pdf=src,
+                            exam_name=exam_name,
+                            subject=subject,
+                            max_retries=max_retries,
+                            independent_verify_fn=ind_fn,
+                            reprocess_region_fn=reproc_fn,
+                        )
+                        source_reports.append(
+                            {
+                                "sourcePdf": src,
+                                "checkedCount": int(rep.get("totalQuestionsChecked") or 0),
+                                "correctionsApplied": int(rep.get("correctionsApplied") or 0),
+                                "correctionsRejected": int(rep.get("correctionsRejected") or 0),
+                                "statusCounts": rep.get("statusCounts") or {},
+                                "allQuestionsVerified": bool(rep.get("allQuestionsVerified")),
+                                "missingQuestionsCount": len(rep.get("missingQuestionsInPdf") or []),
+                                "numberingIssuesCount": len(rep.get("numberingAndPageOrderIssues") or []),
+                            }
+                        )
+                    except Exception as exc:
+                        source_reports.append({"sourcePdf": src, "error": str(exc)})
+
+            # Final state for the archive scope: collect anything still requiring manual editing
+            all_qs = PYQ_BANK.list_questions(exam_name=exam_name, subject=subject, limit=2000)
+            src_set = set(sources)
+            scoped_qs = [q for q in all_qs if str(q.get("sourcePdf") or "").strip() in src_set]
+            remaining_flagged: list[dict[str, Any]] = []
+            verified_count = 0
+            pending_count = 0
+            for q in scoped_qs:
+                st = str(q.get("verificationStatus") or "pending_review")
+                issues: list[str] = []
+                for it in (q.get("autoVerifyReport") or {}).get("issues") or []:
+                    msg = str(it.get("message") or "").strip() if isinstance(it, dict) else str(it).strip()
+                    if msg:
+                        issues.append(msg)
+                if not issues and q.get("reviewReason"):
+                    issues = [p.strip() for p in str(q["reviewReason"]).split("|") if p.strip()]
+                if st == "flagged_uncertain" or q.get("needsManualReview"):
+                    remaining_flagged.append(
+                        {
+                            "id": q.get("id"),
+                            "sourcePdf": q.get("sourcePdf") or "",
+                            "originalQNo": q.get("originalQNo") or "",
+                            "pageNumber": q.get("pageNumber") or 1,
+                            "questionText": str(q.get("questionText") or "")[:400],
+                            "issues": issues[:8],
+                        }
+                    )
+                elif st == "verified":
+                    verified_count += 1
+                else:
+                    pending_count += 1
+
+            self._send_json(
+                200,
+                {
+                    "archive": True,
+                    "checkedCount": int(det_res.get("checkedCount") or 0),
+                    "correctedCount": int(det_res.get("correctedCount") or 0),
+                    "verifiedCount": verified_count,
+                    "pendingCount": pending_count,
+                    "flaggedCount": len(remaining_flagged),
+                    "remainingFlagged": remaining_flagged,
+                    "sourceReports": source_reports,
+                    "deterministic": {
+                        "checkedCount": det_res.get("checkedCount") or 0,
+                        "correctedCount": det_res.get("correctedCount") or 0,
+                        "verifiedCount": det_res.get("verifiedCount") or 0,
+                        "flaggedCount": det_res.get("flaggedCount") or 0,
+                        "perSource": det_res.get("perSource") or [],
+                    },
+                    "deepVerifyRan": not bool(payload.get("skipDeepVerify")),
+                    "deterministicOnly": det_only,
+                },
+            )
+            return
+
         if path == "/api/pyq/repair-flagged":
             api_key_r = get_api_key(payload)
             if not api_key_r and not bool(payload.get("deterministicOnly")):
-                self._send_json(401, {"error": "No Gemini API key provided. Enter your Google Gemini API key in API Settings."})
+                self._send_json(401, {"error": "No Nematron API key provided. Enter your Google Nematron API key in API Settings."})
                 return
             q_ids_raw = payload.get("questionIds")
             q_ids = [int(x) for x in q_ids_raw] if isinstance(q_ids_raw, list) and q_ids_raw else ([int(payload["questionId"])] if payload.get("questionId") else None)
@@ -2246,8 +2660,10 @@ class ExampointHandler(BaseHTTPRequestHandler):
                 sys_i = (
                     "You are an expert Indian exam paper visual corrector & mathematical archivist. "
                     "The user flagged ONE specific extracted question because its diagram crop or wording/options had an error. "
-                    "Inspect the original PDF page image carefully. Return ONLY valid JSON correcting THIS specific question cleanly in English-only (ZERO Hindi), "
-                    "providing exact tight diagramBBox: [ymin, xmin, ymax, xmax] (integers 0-1000) framing ONLY its diagram on the page, PLUS a clean standalone inline svgDiagram (<svg ...>...</svg>) if helpful."
+                    "Inspect the original 300-DPI PDF page image carefully. Return ONLY valid JSON correcting THIS specific question cleanly in English-only (ZERO Hindi), "
+                    "preserving ALL math symbols, superscripts, subscripts, fractions, negative signs, arrows, circuit connections, and axes labels. "
+                    "PRESERVE THE ORIGINAL DIAGRAM CROP: provide exact bounding box diagramBBox: [ymin, xmin, ymax, xmax] (integers 0-1000) framing the complete diagram INCLUDING all labels, arrows, axes ticks, terminals, and figure captions. "
+                    "Do NOT recreate the diagram using AI SVG when a source page image exists (set svgDiagram: null)."
                 )
                 pr = f"""Repair flagged question {rec.get('originalQNo') or ''} from {rec.get('examName')} {rec.get('subject')} ({rec.get('pageRef') or 'Page 1'}).
 User flag note: {note}
@@ -2265,12 +2681,12 @@ Return ONLY valid JSON:
   "verifiedAnswer": "{str(rec.get('verifiedAnswer') or '').replace('"', '')}",
   "hasDiagramOrTable": true,
   "diagramBBox": [0, 0, 0, 0],
-  "diagramDescription": "accurate concise description of diagram/circuit/graph",
-  "svgDiagram": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 200'>...</svg> or null",
+  "diagramDescription": "accurate concise description including all labels, values, axes, and arrows",
+  "svgDiagram": null,
   "englishMissingOrUnreadable": false
 }}"""
                 extra = [self._prepare_vision_inline_part(page_png, "image/png")] if page_png else None
-                parsed_res, _ = call_gemini_with_search(
+                parsed_res, _ = call_nemotron_with_search(
                     api_key=api_key_r,
                     model=model_r,
                     prompt=pr,
@@ -2333,6 +2749,45 @@ Return ONLY valid JSON:
             self._send_json(200, {"deleted": del_res, "evidence": evidence, "questions": remaining})
             return
 
+        if path == "/api/pyq/document-authenticity":
+            source_pdf = str(payload.get("sourcePdf") or "").strip()
+            if not source_pdf:
+                self._send_json(400, {"error": "sourcePdf is required."})
+                return
+            exam_name = str(payload.get("examName") or "").strip()
+            subject = str(payload.get("subject") or "").strip()
+            win_years = int(payload.get("windowYears") or 15)
+            raw_year = payload.get("examYear")
+            try:
+                upd_year = int(raw_year) if raw_year not in (None, "", 0) else None
+            except (TypeError, ValueError):
+                upd_year = None
+            try:
+                res_auth = PYQ_BANK.update_document_authenticity(
+                    source_pdf=source_pdf,
+                    exam_name=exam_name,
+                    subject=subject,
+                    paper_category=payload.get("paperCategory"),
+                    paper_code=payload.get("paperCode"),
+                    set_number=payload.get("setNumber"),
+                    paper_set_code=payload.get("paperSetCode"),
+                    exam_year=upd_year,
+                    official_source_url=str(payload.get("officialSourceUrl") or payload.get("officialEvidenceUrl") or "").strip(),
+                    official_ref=str(payload.get("officialRef") or "").strip(),
+                    marking_scheme_url=str(payload.get("markingSchemeUrl") or "").strip(),
+                    requested_status=str(payload.get("requestedStatus") or payload.get("authenticityStatus") or "").strip(),
+                    window_years=win_years,
+                )
+            except ValueError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            eff_exam = res_auth["sourceDocument"]["examName"] or exam_name or "12th CBSE"
+            eff_subj = res_auth["sourceDocument"]["subject"] or subject or "Mathematics"
+            evidence = PYQ_BANK.analyze_evidence(exam_name=eff_exam, subject=eff_subj, window_years=win_years)
+            questions = PYQ_BANK.list_questions(exam_name=eff_exam, subject=eff_subj, limit=500)
+            self._send_json(200, {**res_auth, "evidence": evidence, "questions": questions})
+            return
+
         if path == "/api/pyq/commit-batch":
             questions = payload.get("questions") or []
             if not isinstance(questions, list) or not questions:
@@ -2359,7 +2814,11 @@ Return ONLY valid JSON:
                 exam_year=payload.get("examYear"),
                 academic_session=str(payload.get("academicSession") or "").strip(),
                 paper_set_code=str(payload.get("paperSetCode") or "").strip(),
+                paper_code=str(payload.get("paperCode") or "").strip(),
+                set_number=str(payload.get("setNumber") or "").strip(),
                 paper_category=paper_cat,
+                official_evidence_url=str(payload.get("officialSourceUrl") or payload.get("officialEvidenceUrl") or "").strip(),
+                official_evidence_ref=str(payload.get("officialRef") or "").strip(),
                 raw_bytes=arch_bytes,
                 total_pages=int(payload.get("totalPages") or 1),
                 ocr_used=bool(payload.get("ocrUsed")),
@@ -2422,8 +2881,8 @@ Return ONLY valid JSON:
                 401,
                 {
                     "error": (
-                        "No Gemini API key provided. Enter your Google Gemini API key in "
-                        "API Settings or set GEMINI_API_KEY in .env."
+                        "No Nematron API key provided. Enter your Google Nematron API key in "
+                        "API Settings or set NEMOTRON_API_KEY in .env."
                     )
                 },
             )
@@ -2441,7 +2900,7 @@ Return ONLY valid JSON:
                 self._send_json(
                     200,
                     {
-                        "mode": "live-gemini-search",
+                        "mode": "live-nemotron-search",
                         "model": validate_model_name(model),
                         "syllabus": syllabus,
                         "grounding": grounding,
@@ -2449,7 +2908,7 @@ Return ONLY valid JSON:
                 )
             elif path == "/api/analyze":
                 sys_inst, prompt = build_analysis_prompt(payload)
-                result, grounding = call_gemini_with_search(
+                result, grounding = call_nemotron_with_search(
                     api_key=api_key,
                     model=model,
                     prompt=prompt,
@@ -2459,7 +2918,7 @@ Return ONLY valid JSON:
                 self._send_json(
                     200,
                     {
-                        "mode": "live-gemini-search",
+                        "mode": "live-nemotron-search",
                         "model": validate_model_name(model),
                         "analysis": result,
                         "grounding": grounding,
@@ -2474,7 +2933,7 @@ Return ONLY valid JSON:
                 self._send_json(
                     200,
                     {
-                        "mode": "live-gemini-search",
+                        "mode": "live-nemotron-search",
                         "model": validate_model_name(model),
                         "papers": papers,
                         "syllabus": syllabus,
@@ -2491,7 +2950,7 @@ Return ONLY valid JSON:
                 self._send_json(
                     200,
                     {
-                        "mode": "live-gemini-search",
+                        "mode": "live-nemotron-search",
                         "model": validate_model_name(model),
                         "papers": verified,
                     },
@@ -2506,6 +2965,10 @@ Return ONLY valid JSON:
                 plain_text = str(payload.get("plainText") or "").strip()
                 approve_clean = bool(payload.get("approveClean", False))
                 det_only = bool(payload.get("deterministicOnly")) or not bool(api_key)
+                try:
+                    max_retries = max(0, min(5, int(payload.get("maxRetries") if payload.get("maxRetries") is not None else 2)))
+                except (TypeError, ValueError):
+                    max_retries = 2
                 rendered_pages: dict[int, bytes] = {}
                 for rp in (payload.get("renderedPages") or []):
                     if isinstance(rp, dict) and rp.get("pageNumber") and rp.get("imageDataUrl"):
@@ -2519,31 +2982,40 @@ Return ONLY valid JSON:
                 j_exam = job_snap["job"]["examName"]
                 j_subj = job_snap["job"]["subject"]
                 bilingual_sys = (
-                    "You are an academic document archivist processing BILINGUAL Hindi+English Indian board examination papers. "
+                    "You are an academic document archivist processing BILINGUAL Hindi+English Indian examination papers. "
                     "STRICT ENGLISH-ONLY MANDATE: Extract and retain ONLY the verbatim ORIGINAL ENGLISH wording exactly as printed. "
                     "COMPLETELY EXCLUDE ALL Hindi/Devanagari text (NEVER translate Hindi, NEVER extract Hindi version alongside English). "
-                    "NO-SPLITTING RULE: Emit EXACTLY ONE JSON question item per main printed question number (Q1, Q2, ..., QN). "
-                    "Keep sub-parts (a)/(b)/(c) or (i)/(ii)/(iii) INSIDE ONE questionText, keep internal 'OR' alternatives inside that SAME item separated by '[OR]', "
-                    "and NEVER emit section headers, general instructions, cover text, or partial cross-page orphans as extra questions. "
-                    "You MUST return an entry in `pages` for EVERY requested pageNumber, even if that page has 0 questions (e.g. Instructions page / Blank page -> set questions: [] and noQuestionsReason: '...'). "
-                    "Whenever a question has a diagram/circuit/graph, include diagramBBox: [ymin, xmin, ymax, xmax] (0-1000) and diagramDescription. Respond ONLY with valid JSON."
+                    "PRESERVE MATH, UNITS & FORMATTING: Faithfully keep equations, vectors, superscripts, subscripts, units, Assertion (A) + Reason (R), and Case Study passages + all sub-questions together. "
+                    "SECTION & NO-SPLITTING RULE: Record the current printed section header (e.g. 'Section A') in `sectionLabel` on each question, emit EXACTLY ONE JSON question item per main printed question number (Q1..QN), keep sub-parts (a)/(b)/(c) or (i)/(ii)/(iii) INSIDE ONE `questionText`, keep internal 'OR' choices inside the same item separated by '[OR]', and NEVER emit standalone section headers/instructions as questions. "
+                    "TABLES & DIAGRAMS: Extract printed tables/matrices/match-columns accurately in GitHub-Flavored Markdown inside `tableMarkdown`. "
+                    "PRESERVE ORIGINAL DIAGRAMS (NO AI RECREATION): For EVERY figure/circuit/graph/ray-diagram/table image, set `hasDiagramOrTable: true`, provide an exact generous bounding box `diagramBBox: [ymin, xmin, ymax, xmax]` (integers 0-1000) enclosing the ENTIRE diagram INCLUDING all arrows, axes labels, tick numbers, node letters, circuit terminals, units, and figure captions (never cut off labels or swap bboxes between questions!), and summarize labels in `diagramDescription`. Put extra figures (e.g. in OR options or case studies) in `secondaryDiagrams: [{label, bbox, description}]`, and graphical MCQ options in `optionDiagrams: [{label, bbox}]`. "
+                    "MULTI-PAGE CONTINUATIONS: If a question starts on the previous page and finishes on this page, set `continuesFromPreviousPage: true`; if it spills onto the next page, set `continuesToNextPage: true`. NEVER invent missing text! "
+                    "You MUST return an entry in `pages` for EVERY requested pageNumber, even if 0 questions exist (`questions: []`, `noQuestionsReason: '...'`). Respond ONLY with valid JSON."
                 )
 
                 def _llm_batch(page_inputs: list[dict]) -> dict:
                     page_nums_str = ", ".join(str(pi["pageNumber"]) for pi in page_inputs)
                     extra_parts = []
                     blocks = []
+                    needs_vision_tier = False
                     for pi in page_inputs:
                         pn = pi["pageNumber"]
                         txt = str(pi.get("text") or "").strip()
-                        if pi.get("isScanned") and pi.get("imageBytes"):
-                            blocks.append(f"--- PAGE {pn} (SCANNED IMAGE ATTACHED) ---")
-                            extra_parts.append(self._prepare_vision_inline_part(pi["imageBytes"], "image/png"))
+                        has_img = bool(pi.get("imageBytes"))
+                        if has_img:
+                            extra_parts.append(self._prepare_vision_inline_part(pi["imageBytes"], pi.get("mimeType") or "image/png"))
+                        if pi.get("isScanned") or pi.get("hasVisualElements"):
+                            needs_vision_tier = True
+                        if has_img and txt:
+                            blocks.append(f"--- PAGE {pn} (HYBRID VISION IMAGE + EMBEDDED TEXT REFERENCE) ---\n{txt[:16000]}")
+                        elif has_img:
+                            blocks.append(f"--- PAGE {pn} (SCANNED/IMAGE PAGE ATTACHED) ---")
                         else:
-                            blocks.append(f"--- PAGE {pn} EMBEDDED TEXT ---\n{txt[:7500]}")
+                            blocks.append(f"--- PAGE {pn} EMBEDDED TEXT ---\n{txt[:16000]}")
                     pr = f"""Extract ONLY original ENGLISH questions from these {len(page_inputs)} page(s) ({page_nums_str}) of {j_exam} {j_subj}.
-NO-SPLITTING RULE: Emit EXACTLY ONE JSON question item per main printed question number (Q1, Q2, ..., QN). Keep sub-parts (a)/(b)/(c) or (i)/(ii)/(iii) inside ONE questionText; keep internal OR alternatives inside that same item separated by '[OR]'; NEVER duplicate Hindi translations or emit instructions/section titles as questions.
-CRITICAL COMPLETENESS RULE: Include a JSON object in `"pages"` for EVERY requested pageNumber ([{page_nums_str}]). Do NOT omit empty/instruction pages — set `"questions": []` and `"noQuestionsReason": "Instructions / Blank / Cover page"`.
+Inspect BOTH the attached high-DPI page image(s) AND text reference for symbols, superscripts/subscripts, tables, diagrams, graphs, circuits, Assertion-Reason pairs, Case Studies, and MCQ options.
+NO-SPLITTING RULE: Emit EXACTLY ONE JSON question item per main printed question number. Keep sub-parts (a)/(b)/(c) or (i)/(ii)/(iii) inside ONE questionText; keep internal OR alternatives separated by '[OR]'. Put printed section title in sectionLabel.
+CRITICAL COMPLETENESS RULE: Include a JSON object in `"pages"` for EVERY requested pageNumber ([{page_nums_str}]). Do NOT omit empty/instruction pages — set `"questions": []` and `"noQuestionsReason"`.
 Return JSON:
 {{
   "pages": [
@@ -2553,17 +3025,24 @@ Return JSON:
       "questions": [
         {{
           "originalQNo": "Q1",
+          "sectionLabel": "Section A",
           "questionText": "verbatim ENGLISH wording only (NO Hindi)",
           "chapter": "prescribed chapter",
           "topic": "topic",
           "marks": 1,
           "questionType": "MCQ | Assertion-Reason | Very Short Answer | Short Answer | Case Study | Long Answer",
           "options": ["(A) ...", "(B) ...", "(C) ...", "(D) ..."],
+          "tableMarkdown": "",
           "verifiedAnswer": "",
           "extractionConfidence": 0.95,
+          "sourceBBox": null,
           "hasDiagramOrTable": false,
           "diagramBBox": null,
           "diagramDescription": "",
+          "secondaryDiagrams": [],
+          "optionDiagrams": [],
+          "continuesFromPreviousPage": false,
+          "continuesToNextPage": false,
           "englishMissingOrUnreadable": false,
           "flagReason": "",
           "hindiCounterpartsExcluded": 1
@@ -2574,13 +3053,13 @@ Return JSON:
 }}
 Document Batch Content:
 {chr(10).join(blocks)}"""
-                    parsed_res, gr = call_gemini_with_search(
+                    parsed_res, gr = call_nemotron_with_search(
                         api_key=api_key,
-                        model=resolve_stage_model(model, "ocr"),
+                        model=resolve_stage_model(model, "ocr-vision" if (needs_vision_tier or extra_parts) else "ocr"),
                         prompt=pr,
                         system_instruction=bilingual_sys,
                         temperature=0.0,
-                        timeout=110,
+                        timeout=120,
                         use_search=False,
                         extra_parts=extra_parts or None,
                     )
@@ -2590,19 +3069,19 @@ Document Batch Content:
 
                 def _llm_single_page(txt: str, img_bytes: bytes | None, mtype: str, pref: str, pnum: int) -> dict:
                     pr = f"""Extract ONLY original ENGLISH questions from Page {pnum} ({pref}) of {j_exam} {j_subj}.
-If there are visual diagrams/circuits/graphs, output `diagramBBox: [ymin, xmin, ymax, xmax]` (0-1000) and `diagramDescription`.
+Inspect the attached page image carefully for superscripts/subscripts, mathematical symbols, circuits, graphs, tables (`tableMarkdown`), graphical MCQ options (`optionDiagrams`), secondary figures (`secondaryDiagrams`), and primary figure `diagramBBox: [ymin, xmin, ymax, xmax]` (0-1000).
 If this page has zero questions (cover/instructions/blank), return `"questions": []` and set `"noQuestionsReason"`.
-Return JSON: {{"pages": [{{"pageNumber": {pnum}, "noQuestionsReason": "", "questions": [{{"originalQNo": "Q1", "questionText": "...", "chapter": "...", "topic": "...", "marks": 1, "questionType": "MCQ | Assertion-Reason | VSA | SA | Case Study | LA", "options": [], "extractionConfidence": 0.92, "hasDiagramOrTable": false, "diagramBBox": null, "diagramDescription": "", "englishMissingOrUnreadable": false, "flagReason": ""}}]}}]}}"""
+Return JSON: {{"pages": [{{"pageNumber": {pnum}, "noQuestionsReason": "", "questions": [{{"originalQNo": "Q1", "sectionLabel": "Section A", "questionText": "...", "chapter": "...", "topic": "...", "marks": 1, "questionType": "MCQ | Assertion-Reason | VSA | SA | Case Study | LA", "options": [], "tableMarkdown": "", "extractionConfidence": 0.92, "sourceBBox": null, "hasDiagramOrTable": false, "diagramBBox": null, "diagramDescription": "", "secondaryDiagrams": [], "optionDiagrams": [], "continuesFromPreviousPage": false, "continuesToNextPage": false, "englishMissingOrUnreadable": false, "flagReason": ""}}]}}]}}"""
                     if txt.strip():
-                        pr += f"\nEmbedded Text Reference:\n{txt[:9000]}"
+                        pr += f"\nEmbedded Text Reference:\n{txt[:16000]}"
                     extra = [self._prepare_vision_inline_part(img_bytes, mtype or "image/png")] if img_bytes else None
-                    parsed_res, gr = call_gemini_with_search(
+                    parsed_res, gr = call_nemotron_with_search(
                         api_key=api_key,
-                        model=resolve_stage_model(model, "ocr"),
+                        model=resolve_stage_model(model, "ocr-vision" if img_bytes else "ocr"),
                         prompt=pr,
                         system_instruction=bilingual_sys,
                         temperature=0.0,
-                        timeout=110,
+                        timeout=120,
                         use_search=False,
                         extra_parts=extra,
                     )
@@ -2617,6 +3096,7 @@ Return JSON: {{"pages": [{{"pageNumber": {pnum}, "noQuestionsReason": "", "quest
                     rendered_pages=rendered_pages,
                     plain_text=plain_text,
                     approve_clean=approve_clean,
+                    max_retries=max_retries,
                     llm_batch_fn=None if det_only else _llm_batch,
                     llm_page_fn=None if det_only else _llm_single_page,
                 )
@@ -2678,8 +3158,8 @@ Return JSON: {{"pages": [{{"pageNumber": {pnum}, "noQuestionsReason": "", "quest
                     "Extract and retain ONLY the verbatim ORIGINAL ENGLISH version exactly as printed. "
                     "COMPLETELY EXCLUDE ALL Hindi/Devanagari text. NEVER translate, paraphrase, rewrite, or guess an English version from Hindi! "
                     "If the English version is missing, unreadable, cropped, or garbled, set `englishMissingOrUnreadable: true`, leave `questionText` empty/explanatory tag, and describe the reason in `flagReason`. "
-                    "Preserve exact original question numbers (`originalQNo`), subparts (i)/(ii)/(a)/(b), marks, 4 MCQ options, equations, symbols, scientific notation, tables, and diagram/graph labels. "
-                    "Whenever a question has a visual figure, circuit, ray diagram, or graph on the page image, set `hasDiagramOrTable: true`, give its tight bounding box `[ymin, xmin, ymax, xmax]` in 0-1000 normalized page coordinates (`diagramBBox`), describe labels in `diagramDescription`, and optionally provide a crisp inline `<svg>` in `svgDiagram`. Respond ONLY with valid JSON."
+                    "Preserve exact original question numbers (`originalQNo`), subparts (i)/(ii)/(a)/(b), marks, 4 MCQ options, negative signs, fractions, equations, symbols, superscripts/subscripts, scientific notation, tables, and diagram/graph labels. "
+                    "PRESERVE ORIGINAL DIAGRAMS (DO NOT RECREATE): Whenever a question has a visual figure, circuit, ray diagram, or graph on the page image, set `hasDiagramOrTable: true`, give its full bounding box `[ymin, xmin, ymax, xmax]` in 0-1000 normalized page coordinates (`diagramBBox`) INCLUDING all arrows, node labels, axes, tick values, and captions, describe labels in `diagramDescription`, and set `svgDiagram: null`. Respond ONLY with valid JSON."
                 )
 
                 def _extract_txt(chunk_text: str, page_ref: str) -> list[dict]:
@@ -2710,34 +3190,40 @@ Return JSON:
   ]
 }}
 Document Page Text:\n{chunk_text[:18000]}"""
-                    parsed_res, _ = call_gemini_with_search(api_key=api_key, model=resolve_stage_model(model, "ocr"), prompt=pr, system_instruction=bilingual_sys, temperature=0.0, timeout=90, use_search=False)
+                    parsed_res, _ = call_nemotron_with_search(api_key=api_key, model=resolve_stage_model(model, "ocr"), prompt=pr, system_instruction=bilingual_sys, temperature=0.0, timeout=90, use_search=False)
                     return [q for q in (parsed_res.get("questions") or []) if isinstance(q, dict)]
 
                 def _extract_page_multimodal(chunk_text: str, page_img_bytes: bytes | None, mtype: str, page_ref: str) -> list[dict]:
                     pr = f"""Extract ONLY the verbatim ORIGINAL ENGLISH examination questions from this {exam_name} {subject} page ({page_ref}).
-Inspect the page image carefully for ALL figures, circuits, ray diagrams, graphs, tables, and bounding boxes.
-If a question includes a diagram/figure/graph, you MUST:
+Inspect the page image carefully for ALL equations, superscripts/subscripts, tables (`tableMarkdown`), figures, circuits, ray diagrams, graphs, secondary figures (`secondaryDiagrams`), graphical MCQ options (`optionDiagrams`), and bounding boxes.
+If a question includes a diagram/figure/graph/table, you MUST:
 1) Set `"hasDiagramOrTable": true`
-2) Set `"diagramBBox": [ymin, xmin, ymax, xmax]` (4 integers from 0 to 1000 framing ONLY that diagram cleanly)
-3) Summarize labels/values in `"diagramDescription"`, and optionally include a crisp labeled `<svg viewBox="0 0 340 200">...</svg>` in `"svgDiagram"`.
-Exclude ALL Hindi/Devanagari text (never translate Hindi).
+2) Set `"diagramBBox": [ymin, xmin, ymax, xmax]` (0-1000 enclosing the ENTIRE figure including all labels, arrows, axes ticks, and node letters)
+3) Summarize labels/values in `"diagramDescription"`, extract printed tables in `"tableMarkdown"`, and keep `"svgDiagram": null` (preserve original figure crop cleanly without recreating via AI).
+Exclude ALL Hindi/Devanagari text (never translate Hindi). Keep subparts, `[OR]` alternatives, Assertion-Reason, and Case Study passages intact.
 Return JSON:
 {{
   "questions": [
     {{
       "originalQNo": "Q1",
+      "sectionLabel": "Section A",
       "questionText": "verbatim ENGLISH wording only",
       "chapter": "prescribed chapter",
       "topic": "topic",
       "marks": 1,
       "questionType": "MCQ | Assertion-Reason | Very Short Answer | Short Answer | Case Study | Long Answer",
       "options": ["(A) ...", "(B) ...", "(C) ...", "(D) ..."],
+      "tableMarkdown": "",
       "verifiedAnswer": "",
       "extractionConfidence": 0.95,
       "hasDiagramOrTable": false,
       "diagramBBox": [ymin, xmin, ymax, xmax] or null,
       "diagramDescription": "",
+      "secondaryDiagrams": [],
+      "optionDiagrams": [],
       "svgDiagram": null,
+      "continuesFromPreviousPage": false,
+      "continuesToNextPage": false,
       "englishMissingOrUnreadable": false,
       "flagReason": "",
       "hindiCounterpartsExcluded": 1,
@@ -2746,13 +3232,13 @@ Return JSON:
   ]
 }}"""
                     if chunk_text.strip():
-                        pr += f"\nEmbedded PDF Text Reference:\n{chunk_text[:12000]}"
+                        pr += f"\nEmbedded PDF Text Reference:\n{chunk_text[:16000]}"
                     extra = (
                         [self._prepare_vision_inline_part(page_img_bytes, mtype or "image/png")]
                         if page_img_bytes
                         else None
                     )
-                    parsed_res, _ = call_gemini_with_search(api_key=api_key, model=resolve_stage_model(model, "ocr"), prompt=pr, system_instruction=bilingual_sys, temperature=0.0, timeout=110, use_search=False, extra_parts=extra)
+                    parsed_res, _ = call_nemotron_with_search(api_key=api_key, model=resolve_stage_model(model, "ocr-vision" if page_img_bytes else "ocr"), prompt=pr, system_instruction=bilingual_sys, temperature=0.0, timeout=120, use_search=False, extra_parts=extra)
                     return [q for q in (parsed_res.get("questions") or []) if isinstance(q, dict)]
 
                 def _ocr_bytes(doc_bytes: bytes, mtype: str, page_ref: str) -> list[dict]:
@@ -2792,7 +3278,11 @@ Return JSON:
                         exam_year=exam_year,
                         academic_session=academic_session,
                         paper_set_code=paper_set_code,
+                        paper_code=str(payload.get("paperCode") or "").strip(),
+                        set_number=str(payload.get("setNumber") or "").strip(),
                         paper_category=paper_cat,
+                        official_evidence_url=str(payload.get("officialSourceUrl") or payload.get("officialEvidenceUrl") or "").strip(),
+                        official_evidence_ref=str(payload.get("officialRef") or "").strip(),
                         rendered_pages=rendered_pages,
                         llm_extract_text_fn=_extract_txt,
                         llm_ocr_fn=_ocr_bytes,
@@ -2854,7 +3344,7 @@ Return ONLY valid JSON:
     "orQuestion": null
   }}
 }}"""
-                rep_json, _ = call_gemini_with_search(api_key=api_key, model=model, prompt=pr, system_instruction=sys_i, temperature=0.25, timeout=90, use_search=False)
+                rep_json, _ = call_nemotron_with_search(api_key=api_key, model=model, prompt=pr, system_instruction=sys_i, temperature=0.25, timeout=90, use_search=False)
                 new_q = rep_json.get("question")
                 if not isinstance(new_q, dict) or not new_q.get("questionText"):
                     raise ValueError("Model failed to return replacement question JSON.")
@@ -2941,7 +3431,7 @@ Required question slots (preserve exact `number`, `marks`, `unit`, `type`, and i
 Do NOT duplicate these questions from other sections:
 {chr(10).join(other_qs[:30])}
 Return ONLY valid JSON: {{"questions": [ {{ "number": ..., "type": "...", "marks": ..., "unit": "...", "chapter": "...", "difficulty": "...", "probabilityTag": "AI Regenerated", "pyqReference": "Regenerated Section", "questionText": "...", "options": [...], "stepByStepSolution": "...", "correctAnswer": "...", "orQuestion": null }} ]}}"""
-                sec_json, _ = call_gemini_with_search(api_key=api_key, model=model, prompt=pr, system_instruction=sys_i, temperature=0.28, timeout=120, use_search=False)
+                sec_json, _ = call_nemotron_with_search(api_key=api_key, model=model, prompt=pr, system_instruction=sys_i, temperature=0.28, timeout=120, use_search=False)
                 new_qs = [q for q in (sec_json.get("questions") or []) if isinstance(q, dict)]
                 if len(new_qs) != len(slot_specs):
                     raise ValueError(f"Expected {len(slot_specs)} questions for section, got {len(new_qs)}.")
@@ -2969,7 +3459,7 @@ Return ONLY valid JSON: {{"questions": [ {{ "number": ..., "type": "...", "marks
                 self._send_json(
                     200,
                     {
-                        "mode": "live-gemini-search",
+                        "mode": "live-nemotron-search",
                         "model": validate_model_name(model),
                         "paper": papers[0],
                         "syllabus": syllabus,
@@ -2984,7 +3474,7 @@ Return ONLY valid JSON: {{"questions": [ {{ "number": ..., "type": "...", "marks
                 src = (
                     "Browser API Settings key (open API Settings to update or clear it so .env is used)"
                     if str(payload.get("apiKey") or "").strip()
-                    else ".env file (GEMINI_API_KEY)"
+                    else ".env file (NEMOTRON_API_KEY)"
                 )
                 err_msg = f"{err_msg} [Key source checked: {src}]"
             self._send_json(502, {"error": err_msg})

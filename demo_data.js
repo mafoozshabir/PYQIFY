@@ -173,7 +173,7 @@ window.EXAMPOINT_DEMO_DATA = {
       durationMinutes: 60,
       maxMarks: 32,
       generalInstructions: [
-        "Preview Sample Set (8 High-Yield Questions). Click 'Generate AI Sample Paper' with your Gemini API key for full custom papers.",
+        "Preview Sample Set (8 High-Yield Questions). Click 'Generate AI Sample Paper' with your Nematron API key for full custom papers.",
         "Each MCQ carries +4 marks for correct answer and -1 mark for incorrect answer.",
         "Numerical questions carry +4 marks and -1 negative marking as per latest NTA norms.",
       ],
@@ -467,12 +467,12 @@ window.EXAMPOINT_DEMO_DATA = {
 
 window.EXAMPOINT_STATIC_CATALOG = {
   models: [
-    { id: "smart-hybrid", label: "Smart Hybrid AI (Gemini 3-Flash + 3.1-Flash-Lite + SymPy — Recommended)" },
-    { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash-Lite (Fastest — High Quota)" },
-    { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview (Deep STEM Reasoning & Vision)" },
-    { id: "gemini-flash-lite-latest", label: "Gemini Flash-Lite Latest (Reliable Backup)" },
-    { id: "gemini-flash-latest", label: "Gemini Flash Latest" },
-    { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview (Pro Reasoning Tier)" },
+    { id: "smart-hybrid", label: "Smart Hybrid AI (Nematron 3-Flash + 3.1-Flash-Lite + SymPy — Recommended)" },
+    { id: "nemotron-3.1-flash-lite", label: "Nematron 3.1 Flash-Lite (Fastest — High Quota)" },
+    { id: "nemotron-3-flash-preview", label: "Nematron 3 Flash Preview (Deep STEM Reasoning & Vision)" },
+    { id: "nemotron-flash-lite-latest", label: "Nematron Flash-Lite Latest (Reliable Backup)" },
+    { id: "nemotron-flash-latest", label: "Nematron Flash Latest" },
+    { id: "nemotron-3.1-pro-preview", label: "Nematron 3.1 Pro Preview (Pro Reasoning Tier)" },
   ],
   exams: [
     {
