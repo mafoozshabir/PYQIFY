@@ -1,5 +1,5 @@
 """
-Modular Examination Pattern, Blueprint & Session Syllabus Configuration Engine for Exampoint AI.
+Modular Examination Pattern, Blueprint & Session Syllabus Configuration Engine for PYQIFY.
 
 Supports:
 - CBSE Class 10 & Class 12 (Priority: 12th CBSE Mathematics & 12th CBSE Physics)

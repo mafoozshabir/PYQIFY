@@ -165,7 +165,7 @@ window.EXAMPOINT_DEMO_DATA = {
       ],
     },
     paper: {
-      paperTitle: "Exampoint AI Predicted Sample Paper — JEE Main (Physics)",
+      paperTitle: "PYQIFY Predicted Sample Paper — JEE Main (Physics)",
       exam: "JEE Main",
       subject: "Physics",
       difficulty: "Balanced PYQ Match",

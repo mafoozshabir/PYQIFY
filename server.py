@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Exampoint AI - Local Web Server & Google Nematron Search Grounding Proxy.
+PYQIFY - Local Web Server & Google Nematron Search Grounding Proxy.
 
 Zero third-party dependencies: runs using Python 3.9+ standard library.
 Serves the frontend from ./public and exposes JSON API endpoints for
@@ -489,7 +489,7 @@ def build_syllabus_prompt(payload: dict) -> tuple[str, str]:
     appearing_year = str(payload.get("appearingYear") or "2026-27 (Appearing 2027)").strip()
 
     system_instruction = (
-        "You are Exampoint AI, an official curriculum & exam syllabus specialist. "
+        "You are PYQIFY, an official curriculum & exam syllabus specialist. "
         "Use Google Search when available to verify the exact official prescribed syllabus, "
         "rationalized/deleted topics, and chapter-wise marks blueprint for the requested academic year. "
         "Respond ONLY with valid JSON."
@@ -598,7 +598,7 @@ def build_analysis_prompt(payload: dict) -> tuple[str, str]:
     start_year = end_year - years + 1
 
     system_instruction = (
-        "You are Exampoint AI, an expert Indian & international exam psychometrician and PYQ analyst. "
+        "You are PYQIFY, an expert Indian & international exam psychometrician and PYQ analyst. "
         "You MUST use the Google Search tool when available to fetch authentic previous year question papers "
         "(official CBSE/JKBOSE/NTA/IIT/CISCE past papers, marking schemes, and question archives), "
         "official syllabus rationalizations, and real chapter-wise question frequencies across the requested "
@@ -892,7 +892,7 @@ def build_paper_prompt(
                 )
 
     system_instruction = (
-        "You are Exampoint AI, an official national/state board examination paper setter. "
+        "You are PYQIFY, an official national/state board examination paper setter. "
         "Match the exact standard, rigor, section structure, marks distribution, internal OR choices, "
         "question count, and prescribed syllabus of official sample question papers released by the board. "
         "Respond ONLY with a single valid JSON object."
@@ -3311,7 +3311,7 @@ Return JSON:
                 if target_q is None:
                     raise ValueError(f"Question Q{q_num} not found in paper.")
                 deleted_block = format_deleted_topics_constraint(exam, subject, appearing_year)
-                sys_i = "You are Exampoint AI. Replace a single question cleanly keeping exact marks, unit, questionType, and zero ambiguity, plus a independently verified step-by-step solution. Respond ONLY with JSON."
+                sys_i = "You are PYQIFY. Replace a single question cleanly keeping exact marks, unit, questionType, and zero ambiguity, plus a independently verified step-by-step solution. Respond ONLY with JSON."
                 pr = f"""Replace ONLY Q{q_num} in this {exam} {subject} ({appearing_year}) sample paper.
 {deleted_block}
 Current slot metadata:
@@ -3422,7 +3422,7 @@ Return ONLY valid JSON:
                     }
                     for q in (target_sec.get("questions") or [])
                 ]
-                sys_i = "You are Exampoint AI. Regenerate all questions in this single section keeping exact question numbers, marks, units, Assertion-Reason structure, and internal OR slots. Respond ONLY with JSON."
+                sys_i = "You are PYQIFY. Regenerate all questions in this single section keeping exact question numbers, marks, units, Assertion-Reason structure, and internal OR slots. Respond ONLY with JSON."
                 pr = f"""Regenerate ONLY {target_sec.get('sectionName')} for {exam} {subject} ({appearing_year}).
 {deleted_block}
 Guidance: {instruction}
@@ -3526,11 +3526,11 @@ def main() -> None:
     port = int(os.environ.get("PORT", "8765"))
     host = os.environ.get("HOST", "127.0.0.1")
     server = ThreadingHTTPServer((host, port), ExampointHandler)
-    print(f"Exampoint AI running at http://{host}:{port}", flush=True)
+    print(f"PYQIFY running at http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down Exampoint AI server.", flush=True)
+        print("\nShutting down PYQIFY server.", flush=True)
         server.server_close()
 
 

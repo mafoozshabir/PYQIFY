@@ -1,10 +1,10 @@
-# Exampoint AI
+# PYQIFY
 
 An AI-powered **15-year authentic Previous Year Question (PYQ)** analyzer and **official board-standard sample paper studio** powered by **Google Gemini API + Google Search Grounding**.
 
-## Live Website (GitHub Pages)
+## Repository
 
-Open **[https://imranmuzaffar19.github.io/Exampoint-AI/](https://imranmuzaffar19.github.io/Exampoint-AI/)** and click **Preview Mode — Add Gemini API Key** in the top-right corner to connect your Google Gemini API key directly in the browser.
+Open **[https://github.com/mafoozshabir/PYQIFY](https://github.com/mafoozshabir/PYQIFY)** for the latest source code.
 
 ## Features
 

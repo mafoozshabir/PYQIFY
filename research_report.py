@@ -1,6 +1,6 @@
 """
 Evidence-Based 17-Section Academic Research Report (Deliverable 5) &
-Bundle Quality-Assurance Report (Deliverable 6) Generator for Exampoint AI.
+Bundle Quality-Assurance Report (Deliverable 6) Generator for PYQIFY.
 
 Every statistic is computed strictly from verified SQLite PYQ Bank records,
 official examination configurations, and deterministic QA audit results.
@@ -157,7 +157,7 @@ def generate_academic_research_report(
             "number": 1,
             "title": "Research Objective",
             "content": (
-                f"Prepared with Exampoint AI Research Studio: conduct an evidence-backed analysis of documented historical {exam_name} {subject} "
+                f"Prepared with PYQIFY Research Studio: conduct an evidence-backed analysis of documented historical {exam_name} {subject} "
                 f"question papers (up to a {years_window}-year target archive), extract strictly English-only canonical questions with source traceability, "
                 "and synthesize five methodologically distinct, blueprint-compliant sample papers with independent SymPy/Physics verification."
             ),
@@ -330,7 +330,7 @@ def generate_academic_research_report(
 
     return {
         "reportTitle": f"Academic Research Report — {exam_name} {subject} ({appearing_year})",
-        "institution": "Exampoint AI Research Studio",
+        "institution": "PYQIFY Research Studio",
         "generatedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "exam": exam_name,
         "subject": subject,

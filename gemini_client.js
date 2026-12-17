@@ -700,7 +700,7 @@
     }
 
     const systemInstruction =
-      "You are Exampoint AI, an official curriculum & exam syllabus specialist. " +
+      "You are PYQIFY, an official curriculum & exam syllabus specialist. " +
       "Use Google Search when available to verify the exact official prescribed syllabus, rationalized/deleted topics, and marks blueprint. Respond ONLY with valid JSON.";
 
     const prompt = `Fetch and structure the exact official syllabus for:
@@ -754,7 +754,7 @@ Return ONLY a single valid JSON object:
     const syllabusBlock = formatSyllabusConstraints(payload.syllabusContext, appearingYear);
 
     const systemInstruction =
-      "You are Exampoint AI, an expert exam psychometrician and PYQ analyst. " +
+      "You are PYQIFY, an expert exam psychometrician and PYQ analyst. " +
       "Use Google Search when available to fetch authentic previous year question papers, official exam blueprints, syllabus rationalizations, and chapter-wise frequencies across the requested span. Respond ONLY with valid JSON.";
 
     const prompt = `Perform a deep, authentic ${years}-year previous year question paper (PYQ) analysis using official past papers for:
@@ -1233,7 +1233,7 @@ Return ONLY valid JSON:
       let correction = "";
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const systemInstruction =
-          "You are Exampoint AI, an official national/state board examination paper setter. Match the exact standard, section structure, marks distribution, internal OR choices, question count, and prescribed syllabus. Respond ONLY with a single valid JSON object.";
+          "You are PYQIFY, an official national/state board examination paper setter. Match the exact standard, section structure, marks distribution, internal OR choices, question count, and prescribed syllabus. Respond ONLY with a single valid JSON object.";
         const prompt = `Generate an authentic, official board-standard practice sample question paper + separate SUGGESTED ANSWER KEY AND DETAILED SOLUTIONS grounded in official syllabus & 15-year patterns (${startYear}–2026) in STRICT ENGLISH ONLY:
 - Exam: ${exam}
 - Subject: ${subject}
@@ -3586,7 +3586,7 @@ Return ONLY valid JSON:
       ? Number((paperSummaries.reduce((a, b) => a + Number(b.score || 0), 0) / paperSummaries.length).toFixed(1))
       : 0;
     const sections = [
-      { number: 1, title: "Research Objective", content: `Exampoint AI Academic Research: analyze ${years}-year historical ${exam} ${subject} papers in strict English-only format and synthesize 5 distinct sample papers.` },
+      { number: 1, title: "Research Objective", content: `PYQIFY Academic Research: analyze ${years}-year historical ${exam} ${subject} papers in strict English-only format and synthesize 5 distinct sample papers.` },
       { number: 2, title: "Examination and Subject", content: `${exam} — ${subject} (Session: ${appearingYear})` },
       { number: 3, title: "Historical Period Covered", content: ev.distinctYears.length ? `${ev.distinctYears[0]}–${ev.distinctYears[ev.distinctYears.length - 1]}` : "0 historical papers ingested in browser archive yet." },
       { number: 4, title: "Number of Authentic Papers Analysed", content: `${ev.verifiedPaperCount} paper(s), ${ev.verifiedQuestionCount} question(s) (${ev.approvedVerifiedCount} verified, ${ev.flaggedReviewCount} flagged).` },
@@ -3606,7 +3606,7 @@ Return ONLY valid JSON:
     ];
     const report = {
       reportTitle: `Academic Research Report — ${exam} ${subject} (${appearingYear})`,
-      institution: "Exampoint AI Research Studio",
+      institution: "PYQIFY Research Studio",
       exam,
       subject,
       appearingYear,
@@ -3640,7 +3640,7 @@ Return ONLY valid JSON:
     const subject = paper.subject || "Mathematics";
     const appearingYear = paper.appearingYear || "2026-27 (Appearing 2027)";
     const deletedBlock = formatDeletedTopicsConstraint(exam, subject, appearingYear);
-    const sysInst = "You are Exampoint AI. Replace a single question cleanly keeping exact marks, unit, questionType, strict English-only text, zero ambiguity, and a verified step-by-step solution. Respond ONLY with JSON.";
+    const sysInst = "You are PYQIFY. Replace a single question cleanly keeping exact marks, unit, questionType, strict English-only text, zero ambiguity, and a verified step-by-step solution. Respond ONLY with JSON.";
     const prompt = `Replace ONLY Q${qNum} in this ${exam} ${subject} (${appearingYear}) paper.
 ${deletedBlock}
 Current slot: unit="${targetQ.unit || ""}", chapter="${targetQ.chapter || ""}", type="${targetQ.type || "Subjective"}", marks=${targetQ.marks || 1}, hasOptions=${Boolean((targetQ.options || []).length)}, hasOrChoice=${Boolean(targetQ.orQuestion?.questionText)}.
@@ -3710,7 +3710,7 @@ Return ONLY JSON:
       .filter((_, i) => i !== secIdx)
       .flatMap((s) => (s.questions || []).map((q) => `Q${q.number}: ${String(q.questionText || "").slice(0, 80)}`));
     const deletedBlock = formatDeletedTopicsConstraint(cloned.exam, cloned.subject, cloned.appearingYear);
-    const sysInst = "You are Exampoint AI. Regenerate all questions in this single section keeping exact question numbers, marks, units, Assertion-Reason structure, English-only wording, and internal OR slots. Respond ONLY with JSON.";
+    const sysInst = "You are PYQIFY. Regenerate all questions in this single section keeping exact question numbers, marks, units, Assertion-Reason structure, English-only wording, and internal OR slots. Respond ONLY with JSON.";
     const prompt = `Regenerate ONLY ${targetSec.sectionName} for ${cloned.exam} ${cloned.subject} (${cloned.appearingYear}).
 ${deletedBlock}
 Guidance: ${instruction || "Regenerate this section with fresh, distinct, high-yield board-standard questions."}

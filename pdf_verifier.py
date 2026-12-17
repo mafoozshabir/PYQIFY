@@ -1,5 +1,5 @@
 """
-Independent Automatic PDF Verification Engine for Exampoint AI.
+Independent Automatic PDF Verification Engine for PYQIFY.
 
 Runs separately from the PDF extraction stage so the extractor never approves its own output.
 Cross-checks every extracted question against independent source evidence:

@@ -1928,7 +1928,7 @@
     }
 
     if (!byPdf.size) {
-      el.pyqPdfVaultsContainer.innerHTML = `<div class="info-box small">No extracted PDF databases yet for <strong>${escapeHtml(exam)} (${escapeHtml(subject)})</strong>. Upload a past paper PDF above — Exampoint AI will create a dedicated database for it right here.</div>`;
+      el.pyqPdfVaultsContainer.innerHTML = `<div class="info-box small">No extracted PDF databases yet for <strong>${escapeHtml(exam)} (${escapeHtml(subject)})</strong>. Upload a past paper PDF above — PYQIFY will create a dedicated database for it right here.</div>`;
       return;
     }
 
@@ -3409,7 +3409,7 @@
 
       el.researchReportBody.innerHTML = `
         <div class="paper-header">
-          <div class="practice-disclaimer-bar">${escapeHtml(rep.institution || "Exampoint AI Research Studio")}</div>
+          <div class="practice-disclaimer-bar">${escapeHtml(rep.institution || "PYQIFY Research Studio")}</div>
           <h1>${escapeHtml(rep.reportTitle)}</h1>
           <div class="paper-meta-row">
             <span><strong>Documented Historical Papers:</strong> ${escapeHtml(rep.evidenceSummary?.verifiedPaperCount ?? 0)}</span>
@@ -5578,13 +5578,13 @@
     el.exportResearchMdBtn?.addEventListener("click", async () => {
       await loadResearchReport();
       if (_latestResearchMarkdown) {
-        downloadFile("exampoint_academic_research_report.md", _latestResearchMarkdown, "text/markdown;charset=utf-8");
+        downloadFile("pyqify_academic_research_report.md", _latestResearchMarkdown, "text/markdown;charset=utf-8");
       }
     });
     el.exportResearchJsonBtn?.addEventListener("click", async () => {
       await loadResearchReport();
       if (_latestResearchReport) {
-        downloadFile("exampoint_research_and_qa_deliverables.json", JSON.stringify(_latestResearchReport, null, 2), "application/json;charset=utf-8");
+        downloadFile("pyqify_research_and_qa_deliverables.json", JSON.stringify(_latestResearchReport, null, 2), "application/json;charset=utf-8");
       }
     });
     el.closeEditQModalBtn?.addEventListener("click", closeQuestionEditModal);

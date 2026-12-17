@@ -1,6 +1,6 @@
 """
 Verified Historical PYQ Question Bank, Bilingual English-Only Extractor,
-Document/OCR Ingestion & Research Selection Engine for Exampoint AI.
+Document/OCR Ingestion & Research Selection Engine for PYQIFY.
 
 Features:
 - SQLite-backed centralized historical question bank with automatic schema migration.

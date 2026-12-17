@@ -1,5 +1,5 @@
 """
-Pure-Python OOXML (.docx) exporter & comprehensive math-symbol normalizer for Exampoint AI.
+Pure-Python OOXML (.docx) exporter & comprehensive math-symbol normalizer for PYQIFY.
 
 Generates an authentic two-part Microsoft Word (.docx) document with zero
 third-party dependencies:

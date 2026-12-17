@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Permanent Automated Regression Testing Suite for Exampoint AI.
+Permanent Automated Regression Testing Suite for PYQIFY.
 
 Covers:
 1. Initial CBSE Class 12 Mathematics Regression Paper (all 8 documented defects).
